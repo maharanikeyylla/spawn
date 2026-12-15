@@ -220,12 +220,43 @@ export const diagnosticSchema = z
     structured_output_rejection: z.enum(["raw_json", "schema", "contract"]).optional(),
   })
   .strict()
-  // A gateway response cannot have been observed if the gateway was never
-  // invoked; legacy diagnostics keep both facts null instead.
-  .refine(
-    (value) =>
-      !(value.gateway_invoked === false && value.gateway_response_observed === true),
-  );
+  // An observed gateway response requires an invoked gateway. Legacy
+  // diagnostics keep both facts null; the legacy spelling of the same
+  // contradiction (invoked null, response observed) is refused too.
+  // The same holds downstream, but only against an explicit false:
+  // legacy nulls keep their meaning, while a diagnostic that says the
+  // gateway/provider response was not observed cannot also carry the
+  // status, response kind, usage/identity verdicts, request id,
+  // gateway error or settlement that observing it produces.
+  .refine((value) => {
+    // An explicit false upstream dominates the facts below it, even
+    // when an intermediate flag is a legacy null: only the all-null
+    // legacy spelling (no explicit false anywhere upstream) keeps
+    // downstream facts. A parsed gateway error needs an observed
+    // body; transport-only timeout/unavailable states do not.
+    const gatewayFactsRefused =
+      value.gateway_invoked === false ||
+      value.gateway_response_observed === false;
+    const providerFactsRefused =
+      gatewayFactsRefused || value.provider_response_observed === false;
+    return (
+      !(value.gateway_response_observed === true &&
+        value.gateway_invoked !== true) &&
+      !(value.provider_response_observed === true && gatewayFactsRefused) &&
+      !(value.gateway_invoked === false &&
+        value.gateway_error !== undefined && value.gateway_error !== null) &&
+      !(value.gateway_response_observed === false &&
+        value.gateway_error !== undefined && value.gateway_error !== null &&
+        value.gateway_error.body_state !== "timeout" &&
+        value.gateway_error.body_state !== "unavailable") &&
+      !(gatewayFactsRefused &&
+        (value.http_status !== null || value.response_kind !== null)) &&
+      !(providerFactsRefused &&
+        (value.usage_valid !== null || value.identity_match !== null ||
+          value.provider_request_id_hash !== null ||
+          value.settlement !== undefined))
+    );
+  });
 export type ModelDiagnostic = z.infer<typeof diagnosticSchema>;
 export type DiagnosticUpdate = Partial<ModelDiagnostic>;
 export function projectActionIssues(

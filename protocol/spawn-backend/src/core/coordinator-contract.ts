@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assert, bytes, DomainError, hash, noSecrets } from "../common";
+import { assert, bytes, DomainError, hash, noSecrets, hasVisibleText, hasVisibleLabel } from "../common";
 import { LIMITS } from "../contracts";
 import type { RoomKind, RoomRoleName } from "../room-contracts";
 import { parseCommissioningJson } from "../commissioning/raw-json";
@@ -36,20 +36,23 @@ const oneStepResearchInstruction =
 // strip blank-rendering characters, so a goal of only U+2800, zero-width,
 // Hangul filler, soft hyphen, grapheme joiner or word joiner characters
 // passes a trim() gate while rendering as nothing. Same set as the
-// BLANK_RENDERING rule in commissioning/contracts.ts: Default_Ignorable
-// code points plus U+2800, which is not in that property.
-const BLANK_RENDERING = /[\p{Default_Ignorable_Code_Point}\u2800]/gu;
-const hasVisibleText = (value: string): boolean =>
-  value.replace(BLANK_RENDERING, "").trim().length > 0;
+// BLANK_RENDERING rule used across the backend: Default_Ignorable code
+// points, U+2800 (not in that property), white space, control and format
+// characters, interlinear annotation anchors and Egyptian format controls.
 const identifier = z
   .string()
   .regex(/^[A-Za-z0-9_-]{1,80}$/)
   .refine(noSecrets);
 const text = (limit: number) =>
   z.string().refine((value) => bytes(value) <= limit && noSecrets(value));
-export const planSchema = z
+// The plan shape without the reference refine below, for the
+// structured-output paths: they parse this shape so a reference
+// violation keeps its contract classification (INVALID_MODEL_OUTPUT,
+// structured_output_rejection: "contract") instead of surfacing as a
+// schema rejection.
+const planBaseSchema = z
   .object({
-    summary: text(2048).trim().min(1),
+    summary: text(2048).trim().min(1).refine(hasVisibleLabel),
     specialists: z
       .array(
         z
@@ -58,8 +61,9 @@ export const planSchema = z
             name: text(400)
               .refine((value) => value === value.trim())
               .refine((value) => Array.from(value).length <= 100)
-              .min(1),
-            instructions: text(8192).refine((value) => value.trim().length > 0),
+              .min(1)
+              .refine(hasVisibleLabel),
+            instructions: text(8192).refine(hasVisibleLabel),
             role: z.enum([
               "builder",
               "reviewer",
@@ -80,7 +84,7 @@ export const planSchema = z
         z
           .object({
             step_id: identifier,
-            brief: text(8192).refine((value) => value.trim().length > 0),
+            brief: text(8192).refine(hasVisibleLabel),
             specialist_key: identifier,
             depends_on: z.array(identifier).max(maxSteps - 1),
           })
@@ -90,6 +94,52 @@ export const planSchema = z
       .max(maxSteps),
   })
   .strict();
+
+export const planSchema = planBaseSchema.superRefine((plan, ctx) => {
+    // planReferencesValid refuses these before execution: a repeated
+    // specialist key or step id, a reserved step id, a step naming a
+    // specialist outside the plan, a specialist no step uses, a
+    // repeated or dangling dependency, and a dependency cycle. A plan
+    // parsed through this schema alone must not accept them either.
+    const specialistKeys = new Set(plan.specialists.map((entry) => entry.key));
+    const stepIds = new Set(plan.steps.map((step) => step.step_id));
+    if (specialistKeys.size !== plan.specialists.length)
+      ctx.addIssue({ code: "custom", path: ["specialists"], message: "Duplicate specialist key in plan" });
+    if (stepIds.size !== plan.steps.length)
+      ctx.addIssue({ code: "custom", path: ["steps"], message: "Duplicate step_id in plan" });
+    const usedSpecialists = new Set(plan.steps.map((step) => step.specialist_key));
+    for (let i = 0; i < plan.specialists.length; i++) {
+      if (!usedSpecialists.has(plan.specialists[i]!.key))
+        ctx.addIssue({ code: "custom", path: ["specialists", i, "key"], message: "Every specialist must be used by a step" });
+    }
+    for (let i = 0; i < plan.steps.length; i++) {
+      const step = plan.steps[i]!;
+      if (step.step_id === "planning" || step.step_id.startsWith("review_"))
+        ctx.addIssue({ code: "custom", path: ["steps", i, "step_id"], message: "Reserved step_id in plan" });
+      if (!specialistKeys.has(step.specialist_key))
+        ctx.addIssue({ code: "custom", path: ["steps", i, "specialist_key"], message: "Step specialist_key must reference a specialist in the plan" });
+      if (new Set(step.depends_on).size !== step.depends_on.length)
+        ctx.addIssue({ code: "custom", path: ["steps", i, "depends_on"], message: "Duplicate dependency in plan step" });
+      for (const dep of step.depends_on) {
+        if (!stepIds.has(dep))
+          ctx.addIssue({ code: "custom", path: ["steps", i, "depends_on"], message: "Step depends_on must reference a step in the plan" });
+      }
+    }
+    const byId = new Map(plan.steps.map((step) => [step.step_id, step]));
+    const state = new Map<string, "visiting" | "done">();
+    const visit = (id: string): boolean => {
+      if (state.get(id) === "done") return true;
+      if (state.get(id) === "visiting") return false;
+      const step = byId.get(id);
+      if (!step) return false;
+      state.set(id, "visiting");
+      if (!step.depends_on.every(visit)) return false;
+      state.set(id, "done");
+      return true;
+    };
+    if (!plan.steps.every((step) => visit(step.step_id)))
+      ctx.addIssue({ code: "custom", path: ["steps"], message: "Plan dependencies must be acyclic" });
+});
 
 export function allowedRoles(roomKind: RoomKind): readonly RoomRoleName[] {
   assert(roomKind !== "trading", "TRADING_PAPER_HOST_REQUIRED", 409);
@@ -133,7 +183,7 @@ export type CoordinatorWorkDecisionOutputContract = z.infer<
 export const coordinatorWorkDecisionOutputSchema = z
   .object({
     assessment: nativeWorkRequirementAnalysis,
-    plan: planSchema.nullable(),
+    plan: planBaseSchema.nullable(),
   })
   .strict();
 export const coordinatorReviewOutputContractSchema = z
@@ -160,7 +210,7 @@ export const coordinatorReviewSchema = z
   .object({
     decision: z.enum(["approve", "request_changes"]),
     candidate_hash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    evidence: text(4096).refine((value) => value.trim().length > 0),
+    evidence: text(4096).refine(hasVisibleLabel),
   })
   .strict();
 
@@ -505,7 +555,7 @@ export function coordinatorPlanningSchemaSize(
  * acyclic graph. Counts and roles alone cannot project a plan that breaks
  * any of those: a dangling reference has no target and a cycle has no order.
  */
-function planReferencesValid(plan: z.infer<typeof planSchema>): boolean {
+function planReferencesValid(plan: z.infer<typeof planBaseSchema>): boolean {
   const stepIds = plan.steps.map((step) => step.step_id);
   const specialistKeys = plan.specialists.map((entry) => entry.key);
   if (new Set(stepIds).size !== stepIds.length) return false;
@@ -541,6 +591,36 @@ function planReferencesValid(plan: z.infer<typeof planSchema>): boolean {
   return plan.steps.every((step) => visit(step.step_id));
 }
 
+function researchSynthesisValid(
+  plan: z.infer<typeof planSchema>,
+  contract: CoordinatorPlanOutputContract,
+): boolean {
+  if (contract.room_kind !== "research") return true;
+  const roleByKey = new Map(
+    plan.specialists.map((entry) => [entry.key, entry.role]),
+  );
+  const researchSteps = plan.steps.filter(
+    (step) => roleByKey.get(step.specialist_key) === "researcher",
+  );
+  const synthesisSteps = plan.steps.filter(
+    (step) => roleByKey.get(step.specialist_key) === "synthesizer",
+  );
+  // A budget that affords the researcher-plus-synthesizer pair must fund
+  // both: a synthesis-less research plan executes without producing the
+  // cited synthesis. Only the one-step budget admits a lone researcher,
+  // which does both jobs in its single step.
+  if (contract.max_steps === 1)
+    return researchSteps.length === 1 && synthesisSteps.length === 0;
+  const [synthesis] = synthesisSteps;
+  return (
+    synthesisSteps.length === 1 &&
+    researchSteps.length > 0 &&
+    synthesis !== undefined &&
+    synthesis.depends_on.length === researchSteps.length &&
+    researchSteps.every((step) => synthesis.depends_on.includes(step.step_id))
+  );
+}
+
 /** Validate the entire original plan before a lossless internal action projection. */
 export function coordinatorPlanOutput(
   source: string,
@@ -549,7 +629,7 @@ export function coordinatorPlanOutput(
 ): unknown {
   const contract = checkedOutputContract(coordinatorPlanOutputContractSchema, value);
   const original = parseStructuredOutput(source, diagnostic);
-  const parsed = planSchema.safeParse(original);
+  const parsed = planBaseSchema.safeParse(original);
   const validContract =
     parsed.success &&
     parsed.data.steps.length <= contract.max_steps &&
@@ -561,7 +641,8 @@ export function coordinatorPlanOutput(
     parsed.data.steps.every(
       (step) => step.depends_on.length < contract.max_steps,
     ) &&
-    planReferencesValid(parsed.data);
+    planReferencesValid(parsed.data) &&
+    researchSynthesisValid(parsed.data, contract);
   if (!parsed.success)
     diagnostic?.({
       structured_output_rejection: "schema",

@@ -16,12 +16,13 @@ export const LIMITS = {
 } as const;
 const time = z.number().int().nonnegative().max(8e15);
 // Identifiers and evidence text must contain visible characters: a value
-// of only blank rendering (zero-width, Braille blank, NEL, control or
-// format controls) passes min(1) while naming no chain, mint, record or
-// claim, and distinct blank values render as the same empty label.
+// of only blank rendering (zero-width, Braille blank, NEL, control, format
+// controls or lone combining marks) passes min(1) while naming no chain,
+// mint, record or claim, and distinct blank values render as the same
+// empty label.
 const BLANK_RENDERING =
-  /[\p{Default_Ignorable_Code_Point}\u2800\u115F\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
-const hasVisibleText = (value: string) =>
+  /[\p{Default_Ignorable_Code_Point}\u2800\u115F\p{White_Space}\p{Cc}\p{Cf}\p{Mn}\p{Me}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
+export const hasVisibleText = (value: string) =>
   value.replace(BLANK_RENDERING, "").trim().length > 0;
 const id = z
   .string()
@@ -144,7 +145,79 @@ export const datasetSchema = z
     records: z.array(recordSchema).max(LIMITS.records),
     execution_tape: z.array(executionSchema).max(576),
   })
-  .strict();
+  .strict()
+  .refine((d) => {
+    // validate() refuses a dataset whose two assets are one asset, whose
+    // records repeat an id, become available before their event or expire
+    // before they are available, name an asset outside the pinned pair,
+    // or whose execution tape is acausal or repeats a decision key; a
+    // serialized dataset must not parse into that shape either.
+    const pinned = d.assets.map((a) => JSON.stringify(a));
+    const recordIds = new Set(d.records.map((v) => v.id));
+    const tapeKeys = new Set(
+      d.execution_tape.map((v) => `${v.decision_at_ms}:${v.available_at_ms}`),
+    );
+    // validate() also walks every lineage chain: one root per lineage,
+    // no fork (a parent has one child), the parent present with the
+    // same kind/lineage/scope, available strictly before the child and
+    // not after its event, no cycle, at most LIMITS.lineage long. A
+    // serialized dataset must not parse into a chain validate() refuses.
+    const byId = new Map(d.records.map((v) => [v.id, v]));
+    const roots = new Set<string>();
+    const parents = new Set<string>();
+    const lineageConsistent = d.records.every((v) => {
+      if (!v.parent) {
+        if (roots.has(v.lineage)) return false;
+        roots.add(v.lineage);
+      } else {
+        if (parents.has(v.parent)) return false;
+        parents.add(v.parent);
+      }
+      const seen = new Set<string>();
+      let cur: Record | undefined = v;
+      while (cur) {
+        if (seen.has(cur.id)) return false;
+        seen.add(cur.id);
+        if (seen.size > LIMITS.lineage) return false;
+        const p: Record | undefined = cur.parent
+          ? byId.get(cur.parent)
+          : undefined;
+        if (cur.parent && !p) return false;
+        if (
+          p &&
+          (p.kind !== cur.kind ||
+            p.lineage !== cur.lineage ||
+            p.available_at_ms >= cur.available_at_ms ||
+            p.event_at_ms > cur.event_at_ms ||
+            JSON.stringify(scope(p)) !== JSON.stringify(scope(cur)))
+        )
+          return false;
+        cur = p;
+      }
+      return true;
+    });
+    return (
+      lineageConsistent &&
+      pinned[0] !== pinned[1] &&
+      recordIds.size === d.records.length &&
+      d.records.every(
+        (v) =>
+          v.event_at_ms <= v.available_at_ms &&
+          v.available_at_ms < v.expires_at_ms &&
+          (!("asset" in v) || pinned.includes(JSON.stringify(v.asset))),
+      ) &&
+      tapeKeys.size === d.execution_tape.length &&
+      d.execution_tape.every(
+        (v) =>
+          v.available_at_ms > v.decision_at_ms &&
+          v.event_at_ms >= v.decision_at_ms &&
+          v.event_at_ms <= v.available_at_ms &&
+          v.expires_at_ms > v.available_at_ms &&
+          v.quote_observed_at_ms <= v.available_at_ms &&
+          v.quote_expires_at_ms > v.quote_observed_at_ms,
+      )
+    );
+  });
 export type Dataset = z.infer<typeof datasetSchema>;
 const split = z
   .object({
@@ -154,7 +227,7 @@ const split = z
     decisions: z.array(time).min(1).max(LIMITS.decisions),
   })
   .strict();
-export const registrationSchema = z
+export const registrationObjectSchema = z
   .object({
     schema_version: z.literal(1),
     implementation_version: z.literal(VERSION),
@@ -187,6 +260,31 @@ export const registrationSchema = z
     splits: z.tuple([split, split, split]),
   })
   .strict();
+// validate() refuses a registration whose splits are out of
+// train/calibration/test order, whose decisions leave the split or its
+// horizon tail, whose splits overlap inside the embargo, or whose
+// trailing offsets repeat; the schema is the boundary for serialized
+// registrations validate() has not seen, so it must refuse them too.
+export const registrationSchema = registrationObjectSchema.refine((r) => {
+  const names = ["train", "calibration", "test"];
+  return (
+    JSON.stringify(r.assets[0]) !== JSON.stringify(r.assets[1]) &&
+    new Set(r.trailing_offsets_ms).size === r.trailing_offsets_ms.length &&
+    r.splits.every(
+      (s, i) =>
+        s.name === names[i] &&
+        s.start_ms < s.end_ms &&
+        (i === 0 ||
+          s.start_ms >= r.splits[i - 1].end_ms + r.embargo_ms + r.horizon_ms) &&
+        s.decisions.every(
+          (at, j) =>
+            at >= s.start_ms &&
+            at + r.horizon_ms < s.end_ms &&
+            (j === 0 || at > s.decisions[j - 1]),
+        ),
+    )
+  );
+});
 export type Registration = z.infer<typeof registrationSchema>;
 export function fail(code: string): never {
   throw new Error(code);

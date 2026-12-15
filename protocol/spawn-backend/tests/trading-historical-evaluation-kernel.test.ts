@@ -307,7 +307,7 @@ describe("pure historical accounting over explicit synthetic records", () => {
       const { attempt_hash: ignored, ...body } = attempt;
       attempt.attempt_hash = hash(body);
       expect(() => advanceCell(fixture.registration, fixture.dataset, fixture.records.get("train")!, corrupted, null))
-        .toThrow("HISTORICAL_DAILY_OPENING_CHANGED");
+        .toThrow(index === 0 ? "HISTORICAL_DAILY_OPENING_CHANGED" : "Invalid input");
     }
   });
 
@@ -458,6 +458,53 @@ describe("pure historical accounting over explicit synthetic records", () => {
       expect(cell.attempts[2].feature_hash).not.toBeNull();
     }
   });
+
+  it("refuses semantic evidence from before the partition start", () => {
+    // The first final marks and flow move inside the shifted split; semantic-0 stays before it.
+    const base = pureFixture(part => {
+      if (part.partition !== "final") return;
+      const start = Math.min(...part.records.map(record => record.clocks.event_at_ms));
+      for (const record of part.records) {
+        if (record.id.endsWith("-mark-0") || record.id === "final-flow-0") moveSourceClock(record, start + 3000);
+        else if (record.id === "final-semantic-correction") {
+          moveSourceClock(record, start + 15000);
+          if (record.payload.kind === "semantic") record.payload.direction = 1;
+        } else if (record.payload.kind === "execution") {
+          record.payload.decision_at_ms += 3000; record.payload.fill_at_ms += 3000;
+          moveSourceClock(record, record.clocks.event_at_ms + 3000);
+        }
+      }
+    });
+    // The final split opens 3 s after semantic-0, so that record predates it.
+    const { manifest_hash: _manifest, ...body } = clone(base.dataset);
+    body.intervals[2] = { ...body.intervals[2], start_ms: body.intervals[2].start_ms + 3000 };
+    const dataset = researchDatasetSchema.parse({ ...body, manifest_hash: hash(body) });
+    const fixture = { ...base, dataset, registration: validateRegistration(fixtureHistoricalRegistration(dataset), dataset) };
+    const split = fixture.registration.splits[2], records = fixture.records.get("final")!;
+    const stale = records.find(record => record.id === "final-semantic-0")!;
+    expect(stale.clocks.event_at_ms).toBeLessThan(split.start_ms);
+    expect(stale.clocks.available_at_ms).toBeLessThan(split.start_ms);
+    const correction = records.find(record => record.id === "final-semantic-correction")!;
+    expect(correction.clocks.event_at_ms).toBeGreaterThanOrEqual(split.start_ms);
+    const cells = createCells(fixture.registration, fixture.dataset);
+    const sentiment = runCell(fixture, cells.find(value => value.partition === "final" && value.stress_id === "fee1-min-delay500" && value.arm === "sentiment-flow")!);
+    // Decision 1 still selects pre-partition semantic-0; its cluster must not reach the attempt either.
+    expect(sentiment.attempts[1].reason).toBe("HISTORICAL_FEATURE_OUTSIDE_PARTITION");
+    expect(sentiment.attempts[1].feature_hash).toBeNull();
+    expect(sentiment.attempts[1].cluster_ids).not.toContain("final-cluster-0");
+    expect(sentiment.attempts[0].cluster_ids).not.toContain("final-cluster-0");
+    // Decision 2 selects the in-split correction instead, so features compute again.
+    expect(sentiment.attempts[2].feature_hash).not.toBeNull();
+    expect(sentiment.attempts[2].cluster_ids).toContain("final-cluster-0");
+    const donor = runCell(fixture, cells.find(value => value.partition === "final" && value.stress_id === "fee1-min-delay500" && value.arm === "earlier-semantic-donor")!);
+    expect(donor.attempts[1].reason).toBe("HISTORICAL_FEATURE_OUTSIDE_PARTITION");
+    expect(donor.attempts[1].feature_hash).toBeNull();
+    // Arms that never consume sentiment still compute, but the pre-split cluster stays out of their grouping.
+    const priceFlow = runCell(fixture, cells.find(value => value.partition === "final" && value.stress_id === "fee1-min-delay500" && value.arm === "price-flow-only")!);
+    expect(priceFlow.attempts[1].feature_hash).not.toBeNull();
+    expect(priceFlow.attempts[1].cluster_ids).not.toContain("final-cluster-0");
+    expect(priceFlow.attempts[1].cluster_ids).toContain("final-cluster-1");
+  });
 });
 
 function serializedInferenceFixture(dependence: "declared-fixture-stationary-blocks-exchangeable-clusters" | "unavailable" =
@@ -511,7 +558,7 @@ describe("synthetic resampling mechanics without inference or economic qualifica
   it("retains every observation in transitively overlapping whole-event clusters", () => {
     const { registration, cells } = serializedInferenceFixture();
     for (const cell of cells.filter(value => value.partition === "final")) for (let i = 0; i < cell.attempts.length; i++)
-      replaceAttempt(cell, i, { cluster_ids: i ? [`event-${i}`, `event-${i - 1}`] : ["event-0"] });
+      replaceAttempt(cell, i, { cluster_ids: i ? [`event-${i}`, `event-${i - 1}`].sort() : ["event-0"] });
     const result = advanceInference(registration, cells, createInference(registration, cells));
     expect(result.state.results[0]).toMatchObject({ status: "unavailable", observations: 20, blocks: 20, clusters: 1,
       reason: "HISTORICAL_INSUFFICIENT_DEPENDENCE_UNITS", conservative_p: null, inference_qualification: "unavailable" });
@@ -583,6 +630,23 @@ describe("superseded revision availability", () => {
     expect(result.status).toBe("resolved");
     expect(result.reason).toBeNull();
   });
+
+  it("resolves when a not-yet-effective revision has unknown first availability", () => {
+    const fixture = pureFixture(part => {
+      for (const record of part.records) {
+        if (record.id.endsWith("ordinary-base-mark-1"))
+          record.clocks = { ...record.clocks, historical_first_available_at_ms: null, available_at_ms: null,
+            effective_from_ms: record.clocks.effective_from_ms + 10_000 };
+      }
+    });
+    // At +10s the first mark revision is the effective evidence; the second
+    // revision only takes effect at +20s, so its unknown first availability
+    // cannot refuse this cut (a known availability at +15s would be skipped).
+    const result = resolveResearchRecords(fixture.dataset, fixture.records.get("train")!,
+      TRUSTED_RESEARCH_FIXTURE_TIME + 10_000);
+    expect(result.status).toBe("resolved");
+    expect(result.reason).toBeNull();
+  });
 });
 
 describe("issuer evidence agreement", () => {
@@ -597,5 +661,44 @@ describe("issuer evidence agreement", () => {
       TRUSTED_RESEARCH_FIXTURE_TIME);
     expect(result.status).toBe("refused");
     expect(result.reason).toBe("RESEARCH_ISSUER_UNAVAILABLE");
+  });
+});
+
+describe("byte-exhausted attempted fills", () => {
+  it("retains fill evidence when a real kernel attempt exhausts its byte slot", () => {
+    const fixture = pureFixture(part => {
+      const seed = part.records.find(record => record.id.endsWith("-semantic-2"))!;
+      for (let i = 0; i < 2; i++) {
+        const extra = clone(seed);
+        extra.id = `${part.partition}-extra-semantic-${i}`;
+        extra.lineage = extra.id;
+        extra.source_event_id = extra.id;
+        if (extra.payload.kind === "semantic") {
+          extra.payload.cluster_id = extra.id;
+          extra.payload.origin_id = extra.id;
+          extra.payload.independence_group = extra.id;
+        }
+        part.records.push(extra);
+      }
+      for (const record of part.records) {
+        if (record.payload.kind === "semantic")
+          record.payload.cluster_id = record.payload.cluster_id.padEnd(160, "x");
+        if (record.payload.kind === "execution")
+          record.payload.native_asset_id = "native".padEnd(160, "x");
+      }
+    });
+    let cell = createCells(fixture.registration, fixture.dataset).find(cell =>
+      cell.partition === "train" && cell.arm === "sentiment-flow" &&
+      cell.stress_id === "fee1-min-delay500")!;
+    for (let i = 0; i < 3; i++)
+      cell = advanceCell(fixture.registration, fixture.dataset,
+        fixture.records.get("train")!, cell, null).cell;
+    expect(cell.state).toBe("failed");
+    expect(cell.attempts[2]).toMatchObject({
+      outcome: "failed", reason: "HISTORICAL_ATTEMPT_BYTES_EXHAUSTED",
+      action: "refuse", actual_delay_ms: 2000,
+    });
+    expect(cell.attempts[2].fill_input_hash).not.toBeNull();
+    expect(cell.attempts[2].cost_input_hash).not.toBeNull();
   });
 });

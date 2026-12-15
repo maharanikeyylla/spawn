@@ -2,7 +2,7 @@ import { hash } from './offline-conversation.mjs';
 import { ConversationNegotiation, NEGOTIATION_VERSION, termsDigest } from './conversation-negotiation.mjs';
 
 // Serves the seven generated `spawn_*` conversation descriptors from
-// `agents/mcp-contract/spawn-mcp-tools.v1.json` over one ConversationNegotiation.
+// `agents/mcp-contract/reference-conversation-tools.v1.json` over one ConversationNegotiation.
 // The host injects the parsed catalog; arguments are checked against each
 // descriptor's own `inputSchema` before the state machine sees them. A local
 // match is reference evidence only: it does not enable these tools on a host.
@@ -114,7 +114,14 @@ function valid(s, v) {
 export function conversationContract(catalog) {
   const bad = 'CONVERSATION_CONTRACT_CHANGED';
   const own = (x, k) => { check(plain(x), bad); const d = Object.getOwnPropertyDescriptor(x, k); check(d && 'value' in d, bad); return d.value; };
-  check(own(catalog, 'schema_version') === 'spawn.mcp-contract.v1', bad);
+  const version = own(catalog, 'schema_version');
+  if (version === 'spawn.mcp-reference-profile.v1') {
+    check(own(catalog, 'profile_id') === 'public-conversation.v1' && own(catalog, 'component') === 'registerConversationTools', bad);
+  } else {
+    // Older complete catalogues remain compatible only when the exact seven
+    // descriptors still match this implementation's recorded digest.
+    check(version === 'spawn.mcp-contract.v1', bad);
+  }
   const all = own(catalog, 'tools');
   check(Array.isArray(all) && Object.getPrototypeOf(all) === Array.prototype, bad);
   const tools = NAMES.map(name => {
@@ -131,7 +138,7 @@ export function conversationContract(catalog) {
 export class ConversationTools {
   /**
    * @param negotiation the ConversationNegotiation that holds every state change.
-   * @param catalog     the parsed generated catalog (`spawn-mcp-tools.v1.json`).
+   * @param catalog     the parsed generated catalog (`reference-conversation-tools.v1.json`).
    * @param options     `terms`: the participation terms this host offers on
    *                    `spawn_open_conversation`; `backrooms`: public Backroom
    *                    alias -> registered target ref on this host.
@@ -145,7 +152,7 @@ export class ConversationTools {
     check(contract.sha256 === CONVERSATION_CONTRACT_SHA256, 'CONVERSATION_CONTRACT_CHANGED');
     for (const t of contract.tools) check(Array.isArray(t.required_scopes) && t.required_scopes.length === 1 && t.required_scopes[0] === CONVERSATION_TOOL_SCOPES[t.name], 'CONVERSATION_CONTRACT_CHANGED');
     this.terms = opts.terms ?? {purpose: 'Ordinary Backroom conversation. Grants no execution, funding or publication authority.'};
-    check(plain(this.terms) && Object.keys(this.terms).join() === 'purpose' && typeof this.terms.purpose === 'string' && this.terms.purpose.replace(/[\u200C\u200D]/g, '').trim().length > 0 && !/(?![\u200C\u200D])[\p{Cf}\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(this.terms.purpose) && codePoints(this.terms.purpose) <= 1000);
+    check(plain(this.terms) && Object.keys(this.terms).join() === 'purpose' && typeof this.terms.purpose === 'string' && this.terms.purpose.replace(/[\u200B\u200C\u200D\u2800\u115F\u1160\u3164\uFFA0]|\p{Mn}|\p{Me}/gu, '').trim().length > 0 && !/(?![\u200C\u200D])[\p{Cf}\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(this.terms.purpose) && codePoints(this.terms.purpose) <= 1000);
     const aliases = schemas.get('spawn_open_conversation').properties.target.oneOf.find(s => s.properties.kind.const === 'backroom').properties.alias.enum;
     const backrooms = opts.backrooms ?? {};
     check(plain(backrooms) && Object.entries(backrooms).every(([alias, ref]) => aliases.includes(alias) && typeof ref === 'string' && REF.test(ref)));

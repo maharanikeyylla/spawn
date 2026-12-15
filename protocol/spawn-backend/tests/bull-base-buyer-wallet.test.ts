@@ -618,7 +618,10 @@ describe("Base buyer mandate and original wallet requests", () => {
     });
     const validBound = (BigInt(gas.gas_limit) * BigInt(gas.max_fee_per_gas_wei) + 2000n).toString();
     const corrupt = expect.objectContaining({ code: "BULL_WALLET_REQUEST_CORRUPT", status: 500 });
+    const { request_id: _requestId, ...requestBody } = request;
+    const extraBody = { ...requestBody, signed_bytes: "0xdeadbeef" };
     const cases = [
+      [JSON.stringify({ ...extraBody, request_id: hash(extraBody) }), validBound, signed, original, gas.nonce],
       [JSON.stringify({ ...request, additional_fee_bound_wei: "0" }), validBound, signed, original, gas.nonce],
       [JSON.stringify(request), "0", signed, original, gas.nonce],
       [JSON.stringify(request), validBound, different, original, gas.nonce],
@@ -802,5 +805,114 @@ describe("Base buyer mandate and original wallet requests", () => {
     // Valid plain gas control succeeds cleanly.
     const valid = journal.prepare(id, "approve", { ...gas }, quote, "2000", mandate);
     expect(journal.read(id, "approve")?.request.request_id).toBe(valid.request_id);
+  });
+
+  it("fails closed with DomainError when mandate callbacks/getters, revoked Proxies, or clocks throw or return invalid values", async () => {
+    const mandateErr = expect.objectContaining({
+      code: "BULL_WALLET_MANDATE_REQUIRED",
+      status: 409,
+    });
+    const clockErr = expect.objectContaining({
+      code: "BULL_WALLET_CLOCK_INVALID",
+      status: 500,
+    });
+
+    const throwingAllows = {
+      ...mandate,
+      allows: () => {
+        throw new Error("mandate store offline");
+      },
+    };
+    expect(() =>
+      journal.prepare(id, "approve", gas, quote, "2000", throwingAllows),
+    ).toThrow(mandateErr);
+    expect(journal.read(id, "approve")).toBeNull();
+
+    const revoked = Proxy.revocable(mandate, {});
+    revoked.revoke();
+    expect(() =>
+      journal.prepare(id, "approve", gas, quote, "2000", revoked.proxy),
+    ).toThrow(mandateErr);
+
+    const prepared = journal.prepare(id, "approve", gas, quote, "2000", mandate);
+    const signed = await testPayer.signTransaction(
+      Transaction.from(prepared.unsigned_transaction),
+    );
+    await expect(
+      journal.acceptSignature(id, "approve", signed, throwingAllows, rpc),
+    ).rejects.toThrow(mandateErr);
+    await expect(
+      journal.acceptSignature(id, "approve", signed, revoked.proxy, rpc),
+    ).rejects.toThrow(mandateErr);
+
+    const throwingSignOnlyGetter = {
+      allows: () => true,
+      get signOnly(): BullBaseBuyerMandate["signOnly"] {
+        throw new Error("signOnly getter boom");
+      },
+      submitWithinFeeBound: mandate.submitWithinFeeBound,
+    };
+    await expect(
+      journal.sign(id, "approve", throwingSignOnlyGetter, rpc),
+    ).rejects.toThrow(mandateErr);
+
+    await journal.sign(id, "approve", mandate, rpc);
+    const throwingSubmitGetter = {
+      allows: () => true,
+      signOnly: mandate.signOnly,
+      get submitWithinFeeBound(): BullBaseBuyerMandate["submitWithinFeeBound"] {
+        throw new Error("submit getter boom");
+      },
+    };
+    await expect(
+      journal.submit(id, "approve", throwingSubmitGetter, rpc),
+    ).rejects.toThrow(mandateErr);
+
+    const badClockNan = new BullBaseBuyerWalletJournal(
+      sql,
+      (fn) => fn(),
+      orders,
+      () => Number.NaN,
+    );
+    expect(() =>
+      badClockNan.prepare(
+        id,
+        "fund",
+        { ...gas, nonce: gas.nonce + 1 },
+        quote,
+        "0",
+        mandate,
+      ),
+    ).toThrow(clockErr);
+    const preparedFund = journal.prepare(
+      id,
+      "fund",
+      { ...gas, nonce: gas.nonce + 1 },
+      quote,
+      "0",
+      mandate,
+    );
+    expect(() =>
+      badClockNan.requireUnsignedSigningRequest(id, "fund", preparedFund.request_id),
+    ).toThrow(clockErr);
+
+    const badClockThrow = new BullBaseBuyerWalletJournal(
+      sql,
+      (fn) => fn(),
+      orders,
+      () => {
+        throw new Error("clock unavailable");
+      },
+    );
+    expect(() =>
+      badClockThrow.prepare(
+        id,
+        "fund",
+        { ...gas, nonce: gas.nonce + 1 },
+        quote,
+        "0",
+        mandate,
+      ),
+    ).toThrow(clockErr);
   });
 });

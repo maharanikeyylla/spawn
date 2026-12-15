@@ -40,6 +40,12 @@ class TranscriptEvidenceTest(unittest.TestCase):
         self.assertEqual(evidence["evidence"]["retained_segments"], 1800)
         self.assertEqual(evidence["evidence"]["scope"], "returned_transcript")
 
+    def test_blank_segments_do_not_consume_the_retained_segment_cap(self):
+        segments = [{"start": i, "end": i + .5, "text": "  "} for i in range(512)]
+        segments.append({"start": 600, "end": 601, "text": "Real speech."})
+        value = _transcript({"language": "en", "segments": segments}, 1_800_000)
+        self.assertEqual([s["text"] for s in value["segments"]], ["Real speech."])
+
     def test_preserves_complete_long_text_and_multibyte_accounting(self):
         text = "This complete thought must survive. " * 40 + "終了。"
         value = normalized({"segments": [{"start": 1, "end": 30, "text": text}]})
@@ -124,6 +130,26 @@ class TranscriptEvidenceTest(unittest.TestCase):
         changed["segments"][0]["words"][1]["start"] = 10 ** 500
         self.assertNotIn("words", normalized(changed)["segments"][0])
 
+    def test_word_timing_at_exact_half_millisecond_matches_segment_rounding(self):
+        # 0.0625s is exactly 62.5ms in binary. Segment boundaries round
+        # half-up to 63ms (transcript._milliseconds); word boundaries must
+        # use the same rule, or the word starts before its segment and
+        # every word timing is dropped.
+        raw = {"segments": [{"start": .0625, "end": 1, "text": "Hello", "words": [
+            {"start": .0625, "end": .5, "word": "Hello"},
+        ]}]}
+        value = normalized(raw)
+        self.assertEqual(value["segments"][0]["start_ms"], 63)
+        self.assertEqual(value["segments"][0]["words"], [
+            {"start_ms": 63, "end_ms": 500, "text": "Hello"},
+        ])
+        self.assertEqual(value["evidence"]["word_timed_segments"], 1)
+        legacy = _transcript(raw, 2000)
+        self.assertEqual(legacy["segments"][0]["start_ms"], 63)
+        self.assertEqual(legacy["segments"][0]["words"], [
+            {"start_ms": 63, "end_ms": 500, "text": "Hello"},
+        ])
+
     def test_invalid_or_excessive_evidence_refuses_instead_of_slicing(self):
         for segment in (
             {"start": math.nan, "end": 1, "text": "invalid"},
@@ -141,6 +167,20 @@ class TranscriptEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "TRANSCRIPT_TEXT_LIMIT"):
             normalized({"segments": [{"start": i, "end": i + 1, "text": "a" * 4000}
                                      for i in range(MAX_TEXT_BYTES // 4000 + 1)]})
+
+    def test_word_text_rejects_control_and_bidi_without_losing_the_sentence(self):
+        # Segment text refuses bidi overrides and controls because it is
+        # burned in as captions; word text is burned in the same way, so a
+        # clean segment must not retain word timings carrying them.
+        for word in ("Hello\u202eworld", "Hello\x00world", "Hello\u2066world"):
+            raw = {"segments": [{"start": 0, "end": 2, "text": "Hello world", "words": [
+                {"start": .1, "end": .4, "word": word},
+            ]}]}
+            with self.subTest(word=word):
+                value = normalized(raw)
+                self.assertEqual(value["segments"][0]["text"], "Hello world")
+                self.assertNotIn("words", value["segments"][0])
+                self.assertEqual(value["evidence"]["word_timed_segments"], 0)
 
     def test_word_limits_match_utf16_without_losing_the_sentence(self):
         text = "\U0001f600" * 33

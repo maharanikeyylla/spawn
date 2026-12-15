@@ -69,9 +69,11 @@ function makeFixture(overrides: Record<string, unknown> = {}) {
   const read: typeof fetch = async (input) => {
     const url = new URL(String(input));
     const path = url.pathname + url.search;
-    return path in responses
-      ? Response.json(responses[path])
-      : new Response(null, { status: 404 });
+    if (!(path in responses)) return new Response(null, { status: 404 });
+    const body = responses[path];
+    return typeof body === "string"
+      ? new Response(body, { headers: { "content-type": "application/json" } })
+      : Response.json(body);
   };
   return { registry, catalog, read };
 }
@@ -225,6 +227,92 @@ describe("readBullCapabilities cache isolation and duplicate registry guards", (
     expect(result.bridge_pairs).toHaveLength(2);
   });
 
+  it("rejects duplicate registry chain names", async () => {
+    for (const chains of [
+      [
+        { name: "Ethereum", status: "planned" },
+        { name: "Ethereum", status: "planned" },
+      ],
+      [
+        { name: "Ethereum", status: "planned" },
+        { name: "Ethereum", status: "live" },
+      ],
+    ]) {
+      const { registry } = makeFixture();
+      await expect(
+        readBullCapabilities(
+          makeFixture({ "/api/v1": { ...registry, chains } }).read,
+        ),
+      ).rejects.toMatchObject({
+        code: "BULL_CAPABILITIES_UNAVAILABLE",
+        status: 502,
+      });
+    }
+    const { registry } = makeFixture();
+    const result = await readBullCapabilities(
+      makeFixture({
+        "/api/v1": {
+          ...registry,
+          chains: [
+            { name: "Ethereum", status: "planned" },
+            { name: "Base", status: "planned" },
+          ],
+        },
+      }).read,
+    );
+    expect(result.planned_chains).toEqual(["Ethereum", "Base"]);
+  });
+
+  it("rejects duplicate or non-positive supported chain ids", async () => {
+    const withBase = (id: number) => {
+      const registry = makeTwoChainRegistry([]);
+      registry.supportedChains.push({
+        key: "base",
+        name: "Base",
+        id,
+        status: "live",
+        stable: "USDC",
+        gas: "ETH",
+        deals: false,
+        unsupportedTemplates: [],
+        contracts: {},
+      });
+      registry.connectivity.chains.push({
+        key: "base",
+        agreements: false,
+        rfqMarket: false,
+        bridge: true,
+        agentIdentity: false,
+      });
+      return registry;
+    };
+    // Ethereum already carries id 1 in the two-chain registry: a second
+    // live entry under another key naming the same chain id is a
+    // conflicting registry, not a second chain.
+    await expect(
+      readBullCapabilities(makeFixture({ "/api/v1": withBase(1) }).read),
+    ).rejects.toMatchObject({
+      code: "BULL_CAPABILITIES_UNAVAILABLE",
+      status: 502,
+    });
+    for (const id of [0, -1]) {
+      await expect(
+        readBullCapabilities(makeFixture({ "/api/v1": withBase(id) }).read),
+      ).rejects.toMatchObject({
+        code: "BULL_CAPABILITIES_UNAVAILABLE",
+        status: 502,
+      });
+    }
+    const result = await readBullCapabilities(
+      makeFixture({ "/api/v1": withBase(8453) }).read,
+    );
+    expect(result.chains.map((chain) => chain.chain_id)).toEqual([
+      null,
+      1,
+      8453,
+    ]);
+  });
+
   it("rejects a self-pair in cross-chain bridge pairs", async () => {
     const registry = makeTwoChainRegistry([
       { a: "solana", b: "solana", status: "live", assets: "USDC only" },
@@ -275,6 +363,24 @@ function makeTwoChainRegistry(
   };
 }
 
+
+describe("bull registry duplicate JSON keys", () => {
+  it("refuses a registry response carrying two supportedChains values", async () => {
+    const { registry } = makeFixture();
+    // JSON.parse keeps only the last duplicate, so the empty first
+    // supportedChains would be silently discarded and the registry
+    // qualified as the second value; a reader that keeps the first sees
+    // a different registry. The sibling Bull hiring-evidence reader
+    // already refuses duplicate keys via parseCommissioningJson.
+    const raw =
+      '{"supportedChains":[],' + JSON.stringify(registry).slice(1);
+    const fixture = makeFixture({ "/api/v1": raw });
+    await expect(readBullCapabilities(fixture.read)).rejects.toMatchObject({
+      code: "BULL_CAPABILITIES_UNAVAILABLE",
+      status: 502,
+    });
+  });
+});
 
 describe("bull x402 kind bounds", () => {
   const kind = (x402Version: number, assetDecimals: number) => ({

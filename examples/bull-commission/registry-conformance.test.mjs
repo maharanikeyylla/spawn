@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { auditLiveRegistry, checkRegistry, chainPins, bridgePins, bridgeDescriptor, auxiliaryContracts, templates, recipes, projectBlocks } from './registry-conformance.mjs';
 
 // Synthetic registry shaped from the reviewed public pin; not a live receipt.
@@ -63,6 +65,26 @@ test('junk or duplicated registered-token entries do not inflate the count', () 
   const f = fixture();
   f.project.tokens = [{ symbol: 'A' }, { symbol: 'B' }];
   assert.equal(checkRegistry(f).registered_project_tokens, 2);
+});
+
+test('the same EVM token address in checksum and lowercase form is one token, not two', () => {
+  const checksummed = '0x' + 'Ab'.repeat(20);
+  const f = fixture();
+  f.project.tokens = [
+    { symbol: 'FIXTURE', address: checksummed },
+    { symbol: 'FIXTURE', address: checksummed.toLowerCase() },
+  ];
+  assert.throws(() => checkRegistry(f), /registered token duplicate/);
+  // The same address on two chains is two tokens, and a Solana mint is
+  // base58, so its case is significant and must not be folded.
+  const g = fixture();
+  g.project.tokens = [
+    { chain: 'base', address: checksummed },
+    { chain: 'arc', address: checksummed.toLowerCase() },
+    { mint: 'AbC' },
+    { mint: 'aBc' },
+  ];
+  assert.equal(checkRegistry(g).registered_project_tokens, 4);
 });
 
 for (const [label, mutate] of [
@@ -149,4 +171,33 @@ test('a body of unbounded empty chunks is refused, not buffered forever', async 
     },
   }));
   await assert.rejects(auditLiveRegistry(empty), /too large/);
+});
+
+test('a registry response with duplicate object keys is refused', async () => {
+  // JSON.parse keeps only the last duplicate, so a registry body naming a
+  // field twice would be audited as the second value while a reader that
+  // keeps the first sees a different registry than the one qualified here.
+  await assert.rejects(
+    auditLiveRegistry(async () => new Response('{"chains":[],"chains":[]}')),
+    /duplicate key "chains"/,
+  );
+});
+
+
+test('direct and self-preloaded registry commands run once; inline imports remain imports', () => {
+  const target = new URL('./registry-conformance.mjs', import.meta.url);
+  // The CLI is exercised with a local throwing fetch. This test must never
+  // depend on a live registry or send an external request.
+  const stub = 'data:text/javascript,' + encodeURIComponent('globalThis.fetch = async () => { throw Error("LOCAL_FETCH_STUB"); };');
+  for (const preload of [[], ['--import', target.href]]) {
+    const result = spawnSync(process.execPath, ['--import', stub, ...preload, fileURLToPath(target)], { encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr.match(/LOCAL_FETCH_STUB/g)?.length, 1, result.stderr);
+  }
+  const imported = spawnSync(process.execPath, ['--import', stub, '--input-type=module', '-e',
+    `const m = await import(${JSON.stringify(target.href)}); process.stdout.write(typeof m.checkRegistry);`, fileURLToPath(target)], { encoding: 'utf8' });
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(imported.stdout, 'function');
+  assert.equal(imported.stderr, '');
 });

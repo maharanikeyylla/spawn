@@ -35,6 +35,17 @@ function checkedTxHash(value: string): string {
   assert(parsed.success, "INVALID_EXTERNAL_REQUEST", 422);
   return parsed.data;
 }
+
+function parseDomain<T>(
+  schema: z.ZodType<T>,
+  value: unknown,
+  code: string,
+  status: number,
+): T {
+  const parsed = schema.safeParse(value);
+  assert(parsed.success, code, status);
+  return parsed.data;
+}
 // 78 decimal digits reach past 2**256. The Base signer encodes every one of
 // these as a uint256, so a larger value can be approved but never signed.
 const UINT = /^(0|[1-9][0-9]{0,77})$/;
@@ -261,6 +272,23 @@ export class BullFundedOrderStore {
       PRIMARY KEY(order_id,revision,kind))`);
   }
 
+  private nowMs(code = "BULL_ORDER_EXPIRED"): number {
+    let now: unknown;
+    try {
+      assert(typeof this.now === "function", code, 409);
+      now = this.now();
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new DomainError(code, 409);
+    }
+    assert(
+      typeof now === "number" && Number.isSafeInteger(now) && now > 0,
+      code,
+      409,
+    );
+    return now;
+  }
+
   /** A dependent evidence journal may only commit with this same SQL authority. */
   assertSqlAuthority(sql: SqlLike): void {
     assert(sql === this.sql, "BULL_ORDER_SQL_AUTHORITY_MISMATCH", 500);
@@ -355,7 +383,12 @@ export class BullFundedOrderStore {
       );
       const orderDigest = hash(terms);
       for (const role of ["buyer", "seller"] as const) {
-        const item = approval.parse(approvals[role]);
+        const item = parseDomain(
+          approval,
+          approvals[role],
+          "BULL_ORDER_APPROVAL_MISMATCH",
+          403,
+        );
         const buyer = role === "buyer";
         assert(
           item.role === role &&
@@ -382,10 +415,11 @@ export class BullFundedOrderStore {
         );
         return existing;
       }
+      const now = this.nowMs();
       assert(
-        terms.expires_at_seconds * 1000 > this.now() &&
+        terms.expires_at_seconds * 1000 > now &&
           (!terms.fee_quote ||
-            terms.fee_quote.expires_at_seconds * 1000 > this.now()),
+            terms.fee_quote.expires_at_seconds * 1000 > now),
         "BULL_ORDER_EXPIRED",
         409,
       );
@@ -425,7 +459,7 @@ export class BullFundedOrderStore {
         409,
       );
       assert(
-        order.terms.expires_at_seconds * 1000 > this.now(),
+        order.terms.expires_at_seconds * 1000 > this.nowMs(),
         "BULL_ORDER_EXPIRED",
         409,
       );
@@ -440,7 +474,7 @@ export class BullFundedOrderStore {
         terms,
         txHash,
         rpc,
-        this.now() >= terms.expires_at_seconds * 1000
+        this.nowMs() >= terms.expires_at_seconds * 1000
           ? "recover_expired_open"
           : "admit",
       ),
@@ -453,7 +487,12 @@ export class BullFundedOrderStore {
     assert(original.funding_tx, "BULL_FUNDING_INTENT_REQUIRED", 409);
     const observed = await verify(original.terms, original.funding_tx);
     if (!observed) return this.must(orderId);
-    const receipt = chainReceipt.parse(observed);
+    const receipt = parseDomain(
+      chainReceipt,
+      observed,
+      "BULL_ORIGINAL_FUNDING_REQUIRED",
+      409,
+    );
     return this.change(orderId, (order) => {
       assert(
         receipt.transaction_hash === order.funding_tx,
@@ -471,7 +510,7 @@ export class BullFundedOrderStore {
       );
       order.lock = receipt;
       order.status =
-        this.now() >= order.terms.expires_at_seconds * 1000
+        this.nowMs() >= order.terms.expires_at_seconds * 1000
           ? "funded_expired"
           : "funded";
     });
@@ -506,17 +545,18 @@ export class BullFundedOrderStore {
     const current = await verify(original.terms, original.funding_tx);
     return this.change(orderId, (order) => {
       if (order.job_id) return;
+      const parsedCurrent = chainReceipt.safeParse(current);
       assert(
         order.status === "funded" &&
           order.lock &&
           !order.settlement_intent &&
-          current &&
-          hash(chainReceipt.parse(current)) === hash(order.lock),
+          parsedCurrent.success &&
+          hash(parsedCurrent.data) === hash(order.lock),
         "BULL_CURRENT_LOCK_REQUIRED",
         409,
       );
       assert(
-        order.terms.expires_at_seconds * 1000 > this.now(),
+        order.terms.expires_at_seconds * 1000 > this.nowMs(),
         "BULL_ORDER_EXPIRED",
         409,
       );
@@ -528,7 +568,12 @@ export class BullFundedOrderStore {
 
   /** Call from the host's authorized, byte-verified delivery path. */
   recordDelivery(orderId: string, value: BullDelivery) {
-    const delivery = deliverySchema.parse(value);
+    const delivery = parseDomain(
+      deliverySchema,
+      value,
+      "INVALID_EXTERNAL_REQUEST",
+      422,
+    );
     return this.change(orderId, (order) => {
       if (hash(order.delivery) === hash(delivery)) return;
       assert(
@@ -539,7 +584,7 @@ export class BullFundedOrderStore {
         409,
       );
       assert(
-        order.terms.expires_at_seconds * 1000 > this.now(),
+        order.terms.expires_at_seconds * 1000 > this.nowMs(),
         "BULL_ORDER_EXPIRED",
         409,
       );
@@ -564,7 +609,12 @@ export class BullFundedOrderStore {
 
   /** The host verifies the arbiter's authority and retrieves the decision for exactly these bytes. */
   recordReview(orderId: string, value: BullReview) {
-    const review = reviewSchema.parse(value);
+    const review = parseDomain(
+      reviewSchema,
+      value,
+      "INVALID_EXTERNAL_REQUEST",
+      422,
+    );
     return this.change(orderId, (order) => {
       if (hash(order.review) === hash(review)) return;
       assert(
@@ -614,7 +664,7 @@ export class BullFundedOrderStore {
       original.terminal
     )
       return original;
-    const recordedAt = this.now();
+    const recordedAt = this.nowMs();
     const checkpoint = await baseBullReviewCheckpoint(rpc);
     assert(
       original.lock && checkpoint.block_number >= original.lock.block_number,
@@ -737,7 +787,7 @@ export class BullFundedOrderStore {
         "BULL_LOCK_REQUIRED",
         409,
       );
-      const expired = order.terms.expires_at_seconds * 1000 <= this.now();
+      const expired = order.terms.expires_at_seconds * 1000 <= this.nowMs();
       if (kind === "release") {
         assert(
           !expired &&
@@ -883,7 +933,15 @@ export class BullFundedOrderStore {
       throw error;
     }
     if (!observed) return this.must(orderId);
-    const receipt = terminalSchema.parse(observed);
+    const parsedReceipt = terminalSchema.safeParse(observed);
+    if (!parsedReceipt.success) {
+      this.change(orderId, (current) => {
+        if (!current.terminal && !current.deferred_credit)
+          current.settlement_check = "evidence_mismatch";
+      });
+      assert(false, "BULL_TERMINAL_MISMATCH", 409);
+    }
+    const receipt = parsedReceipt.data;
     const intent = original.settlement_intent;
     const order = original;
     const matches =

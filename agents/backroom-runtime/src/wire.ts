@@ -108,12 +108,41 @@ function textContent(content: string | readonly { type: string; text?: string }[
 // Provider bodies and tool arguments are untrusted wire data. A malformed JSON
 // payload must fail with the same contract error as any other invalid response,
 // not surface a raw SyntaxError that bypasses the native failure taxonomy.
+// Duplicate object keys fail the same way at any depth: JSON.parse keeps only
+// the last duplicate, so a body naming "model" (or a nested usage count, or a
+// tool argument) twice would validate as the second value while a reader that
+// keeps the first sees a different response. Same guard the Monid registry
+// restore applies in monid-endpoint-registry.ts.
 function parseWireJson(text: string, code: string): any {
+  let value: any;
   try {
-    return JSON.parse(text);
+    value = JSON.parse(text);
   } catch {
     throw new Error(code);
   }
+  const stack: Array<{ object: boolean; keys?: Set<string>; expectingKey?: boolean }> = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      let end = i + 1;
+      while (text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
+      const top = stack[stack.length - 1];
+      if (top?.object && top.expectingKey) {
+        const key = JSON.parse(text.slice(i, end + 1)) as string;
+        requireCondition(!top.keys?.has(key), code);
+        top.keys?.add(key);
+        top.expectingKey = false;
+      }
+      i = end;
+    } else if (ch === '{') stack.push({ object: true, keys: new Set(), expectingKey: true });
+    else if (ch === '[') stack.push({ object: false });
+    else if (ch === '}' || ch === ']') stack.pop();
+    else if (ch === ',') {
+      const top = stack[stack.length - 1];
+      if (top?.object) top.expectingKey = true;
+    }
+  }
+  return value;
 }
 
 function readSystemSections(rawSections: unknown, code: string): Record<string, string | null> | undefined {
@@ -266,6 +295,11 @@ export async function prepareModelRequest(binding: NativeWorkBinding, bindingHas
     const message = snapshotMessages[i];
     if (role === 'system') continue;
     if (role === 'user') {
+      // Tool messages must immediately follow the assistant tool_calls turn
+      // on the chat-completions wire; a user turn while a declared call is
+      // still unanswered (interrupted tool, compaction cut) would dispatch
+      // a request the gateway rejects, so refuse it locally.
+      requireCondition(declaredCalls.size === 0, 'NATIVE_TOOL_CALL_ID_INVALID');
       let userText: string;
       try {
         const rawContent = readOwnData(message, 'content', 'NATIVE_TEXT_CONTENT_REQUIRED');
@@ -364,6 +398,9 @@ export async function prepareModelRequest(binding: NativeWorkBinding, bindingHas
       // The chat-completions wire refuses an assistant message that has neither
       // content nor tool calls, so a turn with nothing to replay is left out.
       if (!text && !calls.length) continue;
+      // Same wire rule as the user branch: no assistant turn may intervene
+      // between a declared tool call and its result.
+      requireCondition(declaredCalls.size === 0, 'NATIVE_TOOL_CALL_ID_INVALID');
       budget.charge(32);
       for (const call of calls) declaredCalls.set(call.id, call.function.name);
       messages.push({ role: 'assistant', content: text || null,
@@ -372,6 +409,11 @@ export async function prepareModelRequest(binding: NativeWorkBinding, bindingHas
       throw new Error('NATIVE_MESSAGE_ROLE_NOT_QUALIFIED');
     }
   }
+  // Same wire rule at the end of the transcript: a declared call still
+  // unanswered when the context ends (interrupted tool, compaction cut)
+  // would dispatch a wire ending on the assistant tool_calls turn with no
+  // tool message answering it, so refuse it locally too.
+  requireCondition(declaredCalls.size === 0, 'NATIVE_TOOL_CALL_ID_INVALID');
   // Every funded call prompts with a non-system turn (the dispatched command,
   // a tool result, or the summary/compaction text). A system-only or empty
   // context has nothing for the model to answer and must not be dispatched
@@ -439,8 +481,17 @@ export function assistantFromResponse(rawText: string, model: Model<Api>, httpSt
   requireCondition(choice && typeof choice === 'object' && !Array.isArray(choice), 'NATIVE_RESPONSE_INVALID');
   const value = choice.message;
   requireCondition(value && typeof value === 'object' && !Array.isArray(value) && value.role === 'assistant' &&
-    (value.content === null || typeof value.content === 'string'), 'NATIVE_RESPONSE_INVALID');
-  const content: AssistantMessage['content'] = value.content ? [{ type: 'text', text: value.content }] : [];
+    (value.content === null || typeof value.content === 'string') &&
+    (value.refusal === undefined || value.refusal === null || typeof value.refusal === 'string'),
+  'NATIVE_RESPONSE_INVALID');
+  // A model that refuses answers with content null and the refusal in its
+  // own field (the chat-completions shape this wire targets). Reading only
+  // content turned that recorded, paid-for reply into an empty assistant
+  // turn with stopReason stop, so the caller saw the model say nothing.
+  // The refusal is the assistant's text; keep it, after any content.
+  const texts = [value.content, value.refusal].filter(
+    (text): text is string => typeof text === 'string' && text.length > 0);
+  const content: AssistantMessage['content'] = texts.length ? [{ type: 'text', text: texts.join('\n') }] : [];
   if (value.tool_calls !== undefined) {
     requireCondition(Array.isArray(value.tool_calls) && value.tool_calls.length <= 8, 'NATIVE_TOOL_CALLS_INVALID');
     const ids = new Set<string>();
@@ -469,7 +520,9 @@ export function assistantFromResponse(rawText: string, model: Model<Api>, httpSt
     // silently dropped in favour of the computed one.
     (raw.usage.total_tokens === undefined ||
       raw.usage.total_tokens === raw.usage.prompt_tokens + raw.usage.completion_tokens) &&
-    (content.length === 0 || raw.usage.completion_tokens > 0),
+    (content.length === 0 || raw.usage.completion_tokens > 0) &&
+    Number.isSafeInteger(modelContextWindow) && (modelContextWindow as number) > 0 &&
+    raw.usage.prompt_tokens <= (modelContextWindow as number),
   'NATIVE_USAGE_REQUIRED');
   return {
     role: 'assistant', content, api: WIRE_PROTOCOL, provider: PROVIDER_ID, model: modelId,

@@ -1,3 +1,5 @@
+import { parseCommissioningJson } from "../commissioning/raw-json";
+
 /** Only the existing Go publisher owns OAuth grants, dispatch, throttling and retries. */
 export interface SocialScope {
   owner_id: string;
@@ -69,6 +71,11 @@ const BLANK_RENDERING =
   /[\p{Default_Ignorable_Code_Point}\u2800\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
 const hasVisibleText = (value: string) =>
   value.replace(BLANK_RENDERING, "").trim().length > 0;
+// The URL parser strips tab/CR/LF anywhere in the URL and replaces a lone
+// surrogate with U+FFFD, so either one in a route (including its query)
+// would silently dispatch a different request than the caller named.
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
 export interface PublisherClientOptions {
   binding: {
     fetch(request: Request): Promise<Response>;
@@ -96,6 +103,15 @@ function uncertainRequest() {
     "Request outcome is uncertain. Keep this review and retry its unchanged submission.",
   );
 }
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const TOKEN_LIFETIME_SECONDS = 120;
+// A guarded dispatch must still hold this much token lifetime when sent.
+// This leaves a minimum dispatch margin; network or publisher delays can
+// still consume it before the publisher's own expiry check.
+const TOKEN_FRESHNESS_MARGIN_SECONDS = 10;
+// Bounds the mint/guard retries below: a guard that keeps outlasting the
+// token fails the request closed instead of looping without bound.
+const MAX_GUARDED_TOKEN_ATTEMPTS = 3;
 export async function boundedJSON(
   response: Response,
   signal?: AbortSignal,
@@ -128,7 +144,7 @@ export async function boundedJSON(
       // The byte cap alone never trips on empty chunks, so a stream of
       // them would be read without bound. Bound chunk count as the
       // peer-artifact reader does (65,536 chunks).
-      if (size > 2 * 1024 * 1024 || parts.length >= 65_536) {
+      if (size > MAX_RESPONSE_BYTES || parts.length >= 65_536) {
         cancel();
         throw new PublisherFailure("PUBLISHER_RESPONSE_TOO_LARGE", 502);
       }
@@ -149,7 +165,14 @@ export async function boundedJSON(
   }
   try {
     // Fatal: a lossy decode would hand U+FFFD-substituted ids and URLs to callers as valid data.
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    // JSON.parse alone discards duplicate members (last value wins) and
+    // turns 1e999 into Infinity; parse with the strict raw-JSON reader the
+    // other external boundaries use, at this reader's own 2 MiB cap, so a
+    // publisher reply cannot carry two values for one field.
+    return parseCommissioningJson(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      MAX_RESPONSE_BYTES,
+    );
   } catch {
     throw new PublisherFailure("PUBLISHER_INVALID_RESPONSE", 502);
   }
@@ -175,6 +198,11 @@ export class PublisherClient {
     this.now = config.now ?? Date.now;
   }
   async token(scope: SocialScope): Promise<string> {
+    return (await this.mintToken(scope)).token;
+  }
+  private async mintToken(
+    scope: SocialScope,
+  ): Promise<{ token: string; expiresAtSeconds: number }> {
     if (scope === null || typeof scope !== "object" || Array.isArray(scope))
       throw new PublisherFailure("SOCIAL_SCOPE_INVALID", 403);
     const { owner_id, project_id } = scope;
@@ -195,9 +223,7 @@ export class PublisherClient {
     }
     if (bytes.length < 32 || !this.config.issuer || !this.config.audience)
       throw new PublisherFailure("SOCIAL_SIGNING_KEY_UNCONFIGURED", 503);
-    const now = this.now();
-    if (!Number.isSafeInteger(now) || now <= 0 || now > 8.64e15)
-      throw new PublisherFailure("SOCIAL_CLOCK_INVALID", 500);
+    const now = this.nowMs();
     const issued = Math.floor(now / 1000);
     // Tenant = verified project, subject = verified SPAWN owner. Browser never sets either.
     const value =
@@ -210,7 +236,7 @@ export class PublisherClient {
         sub: owner_id,
         iat: issued,
         nbf: issued,
-        exp: issued + 120,
+        exp: issued + TOKEN_LIFETIME_SECONDS,
       });
     const key = await crypto.subtle.importKey(
       "raw",
@@ -224,7 +250,29 @@ export class PublisherClient {
       key,
       new TextEncoder().encode(value),
     );
-    return value + "." + base64url(new Uint8Array(signature));
+    return {
+      token: value + "." + base64url(new Uint8Array(signature)),
+      expiresAtSeconds: issued + TOKEN_LIFETIME_SECONDS,
+    };
+  }
+  private nowMs(): number {
+    let now: unknown;
+    try {
+      if (typeof this.now !== "function")
+        throw new PublisherFailure("SOCIAL_CLOCK_INVALID", 500);
+      now = this.now();
+    } catch (error) {
+      if (error instanceof PublisherFailure) throw error;
+      throw new PublisherFailure("SOCIAL_CLOCK_INVALID", 500);
+    }
+    if (
+      typeof now !== "number" ||
+      !Number.isSafeInteger(now) ||
+      now <= 0 ||
+      now > 8.64e15
+    )
+      throw new PublisherFailure("SOCIAL_CLOCK_INVALID", 500);
+    return now;
   }
   async request<T>(
     scope: SocialScope,
@@ -241,6 +289,9 @@ export class PublisherClient {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 30000)
       throw new PublisherFailure("SOCIAL_TIMEOUT_INVALID", 500);
     if (
+      typeof path !== "string" ||
+      /[\t\r\n]/.test(path) ||
+      LONE_SURROGATE.test(path) ||
       !path.startsWith("/v1/") ||
       path.includes("#") ||
       path.includes("\\") ||
@@ -274,13 +325,38 @@ export class PublisherClient {
     }
     if (target.pathname !== path.split("?", 1)[0])
       throw new PublisherFailure("SOCIAL_ROUTE_INVALID", 400);
+    // Keep the final guard in this async frame: returning a token from an
+    // awaited helper would yield once more after the authority check and
+    // let queued revocation work run before dispatch. A slow guard can
+    // outlast a token, so retry minting and guarding together, with a cap.
+    let requestToken: string;
+    if (input.guard) {
+      let freshToken: string | undefined;
+      for (let attempt = 0; attempt < MAX_GUARDED_TOKEN_ATTEMPTS; attempt += 1) {
+        const minted = await this.mintToken(scope);
+        await input.guard();
+        const remainingSeconds =
+          minted.expiresAtSeconds - Math.floor(this.nowMs() / 1000);
+        if (remainingSeconds > TOKEN_FRESHNESS_MARGIN_SECONDS) {
+          freshToken = minted.token;
+          break;
+        }
+      }
+      if (freshToken === undefined)
+        throw new PublisherFailure(
+          "SOCIAL_TOKEN_STALE",
+          503,
+          "The dispatch guard outlasted the publisher token's lifetime. Retry the request.",
+        );
+      requestToken = freshToken;
+    } else requestToken = await this.token(scope);
+    // All work between the final successful guard and fetch is synchronous.
     const headers = new Headers({
-      Authorization: "Bearer " + (await this.token(scope)),
+      Authorization: "Bearer " + requestToken,
     });
     if (input.body !== undefined)
       headers.set("Content-Type", "application/json");
     if (input.key) headers.set("Idempotency-Key", input.key);
-    if (input.guard) await input.guard();
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {

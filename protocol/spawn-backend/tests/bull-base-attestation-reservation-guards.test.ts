@@ -159,6 +159,12 @@ describe("BullBaseAttestationWalletJournal stored bounds and mandate guards", ()
       ],
       ["wrong schema", { schema: "spawn.wrong.v1" }],
       ["missing anchor_block_number", { anchor_block_number: undefined }],
+      ["extra field", { signed_bytes: "0xdeadbeef" }],
+      // A comma-joined key comparison aliases these two distinct shapes.
+      ["comma-containing replacement key", {
+        review_receipt_id: undefined, review_recorded_at_ms: undefined,
+        "review_receipt_id,review_recorded_at_ms": "hidden",
+      }],
     ];
 
     for (const [, patch] of corruptCases) {
@@ -179,6 +185,36 @@ describe("BullBaseAttestationWalletJournal stored bounds and mandate guards", ()
         500,
       );
     }
+    // A receipt carrying an unknown field is likewise corrupt; the exact
+    // eight-field receipt reads (control).
+    rewriteRequestBody(x.sql, x.id, valid as unknown as Record<string, unknown>, {});
+    const arbiter = new Wallet("0x" + "ab".repeat(32));
+    const signedTx = Transaction.from(
+      await arbiter.signTransaction(Transaction.from(valid.unsigned_transaction)),
+    );
+    const receipt = {
+      transaction_hash: signedTx.hash,
+      block_hash: "0x" + "11".repeat(32),
+      block_number: valid.anchor_block_number + 1,
+      transaction_index: 0,
+      block_timestamp_seconds: 1,
+      agreement_id: valid.agreement_id,
+      review_digest: valid.review_digest,
+      request_id: valid.request_id,
+    };
+    const storeReceipt = (value: unknown) =>
+      x.sql.exec(
+        "UPDATE bull_attestation_wallet_requests SET signed=?,tx_hash=?,receipt=? WHERE order_id=?",
+        signedTx.serialized, signedTx.hash, JSON.stringify(value), x.id,
+      );
+    storeReceipt(receipt);
+    expect(x.attest.read(x.id)?.receipt).toEqual(receipt);
+    storeReceipt({ ...receipt, signed_bytes: "0xdeadbeef" });
+    expectDomainError(
+      () => x.attest.read(x.id),
+      "BULL_ATTESTATION_RESERVATION_CORRUPT",
+      500,
+    );
   });
 
   it("rejects null or malformed mandates with BULL_WALLET_MANDATE_REQUIRED before RPC or signing", async () => {
@@ -293,5 +329,52 @@ describe("BullBaseAttestationWalletJournal stored bounds and mandate guards", ()
     // Valid plain gas control succeeds cleanly.
     const valid = await x.attest.prepare(x.id, { ...gas }, "100", allow, x.rpc);
     expect(x.attest.read(x.id)?.request.request_id).toBe(valid.request_id);
+  });
+
+  it("maps throwing mandate.allows, revoked Proxy mandates, and throwing/invalid clocks to typed DomainError", async () => {
+    const x = await mounted();
+
+    const throwingMandate = {
+      allows: () => {
+        throw new Error("mandate store offline");
+      },
+    };
+    await expectAsyncDomainError(
+      () => x.attest.prepare(x.id, gas, "100", throwingMandate, x.rpc),
+      "BULL_WALLET_MANDATE_REQUIRED",
+      409,
+    );
+
+    const revoked = Proxy.revocable(allow, {});
+    revoked.revoke();
+    await expectAsyncDomainError(
+      () => x.attest.prepare(x.id, gas, "100", revoked.proxy, x.rpc),
+      "BULL_WALLET_MANDATE_REQUIRED",
+      409,
+    );
+
+    const badClock = new BullBaseAttestationWalletJournal(
+      x.sql,
+      (fn) => x.sql.transaction(fn),
+      () => Number.NaN,
+    );
+    await expectAsyncDomainError(
+      () => badClock.prepare(x.id, gas, "100", allow, x.rpc),
+      "BULL_WALLET_CLOCK_INVALID",
+      500,
+    );
+
+    const throwingClock = new BullBaseAttestationWalletJournal(
+      x.sql,
+      (fn) => x.sql.transaction(fn),
+      () => {
+        throw new Error("clock unavailable");
+      },
+    );
+    await expectAsyncDomainError(
+      () => throwingClock.prepare(x.id, gas, "100", allow, x.rpc),
+      "BULL_WALLET_CLOCK_INVALID",
+      500,
+    );
   });
 });

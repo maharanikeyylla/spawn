@@ -128,6 +128,23 @@ export class BullServiceRegistry {
     );
   }
 
+  private nowMs(code: string, status: number): number {
+    let now: unknown;
+    try {
+      assert(typeof this.now === "function", code, status);
+      now = this.now();
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new DomainError(code, status);
+    }
+    assert(
+      typeof now === "number" && Number.isSafeInteger(now) && now > 0,
+      code,
+      status,
+    );
+    return now;
+  }
+
   private enrollment(room: string, service: string) {
     const row = rows<unknown>(
       this.sql,
@@ -163,7 +180,8 @@ export class BullServiceRegistry {
     if (
       p.card.availability !== "available" ||
       !Number.isSafeInteger(source.grant_expires_at_ms) ||
-      source.grant_expires_at_ms <= this.now()
+      source.grant_expires_at_ms <=
+        this.nowMs("BULL_SERVICE_SOURCE_MISMATCH", 409)
     )
       return null;
     assert(
@@ -256,18 +274,23 @@ export class BullServiceRegistry {
     };
   }
   list(room: string, after = "") {
-    const found = rows<{ service: string }>(
-      this.sql,
-      "SELECT service FROM bull_service_enrollments WHERE room=? AND service>? AND digest IS NOT NULL ORDER BY service LIMIT 11",
-      room,
-      after,
-    );
-    const offers = found.slice(0, 10).flatMap(({ service }) => {
-      const offer = this.resolve(room, service);
-      if (!offer || !offer.available_slots) return [];
-      const { p } = offer;
-      return [
-        {
+    const offers = [];
+    let cursor = after;
+    while (offers.length < 10) {
+      const found = rows<{ service: string }>(
+        this.sql,
+        "SELECT service FROM bull_service_enrollments WHERE room=? AND service>? AND digest IS NOT NULL ORDER BY service LIMIT 11",
+        room,
+        cursor,
+      );
+      if (!found.length) break;
+      const exhausted = found.length < 11;
+      for (const { service } of found) {
+        cursor = service;
+        const offer = this.resolve(room, service);
+        if (!offer || !offer.available_slots) continue;
+        const { p } = offer;
+        offers.push({
           card: p.card,
           service_revision: offer.service_revision,
           price_micro_usdc: p.price_micro_usdc,
@@ -277,10 +300,19 @@ export class BullServiceRegistry {
           reviewer_id: p.reviewer_id,
           qualification_evidence_hash: p.qualification_evidence_hash,
           available_slots: offer.available_slots,
-        },
-      ];
-    });
-    return { offers, next_cursor: found.length > 10 ? found[9].service : null };
+        });
+        if (offers.length === 10)
+          return {
+            offers,
+            next_cursor:
+              exhausted && service === found[found.length - 1].service
+                ? null
+                : service,
+          };
+      }
+      if (exhausted) break;
+    }
+    return { offers, next_cursor: null };
   }
   private available(selection: Selection) {
     const offer = this.resolve(selection.room_id, selection.service_id);
@@ -448,7 +480,7 @@ export class BullServiceRegistry {
       const hire = this.owned(buyer, id);
       assert(!hire.cancelled, "BULL_HIRE_CANCELLED", 409);
       assert(
-        buyer.expires_at_ms > this.now() &&
+        buyer.expires_at_ms > this.nowMs("BULL_HIRE_ORIGIN_DENIED", 403) &&
           buyer.room_ids.includes(hire.origin_room_id) &&
           ["conversations:write", "commissions:request"].every((scope) =>
             buyer.scopes.includes(scope),
@@ -527,7 +559,7 @@ export class BullServiceRegistry {
       hire &&
         order.terms.order_id === hire.funded_order_id &&
         hash(order.terms) === hire.funded_terms_digest &&
-        principal.expires_at_ms > this.now() &&
+        principal.expires_at_ms > this.nowMs("BULL_ORDER_NOT_FOUND", 404) &&
         principal.scopes.includes("conversations:read"),
       "BULL_ORDER_NOT_FOUND",
       404,
@@ -556,7 +588,7 @@ export class BullServiceRegistry {
   ) {
     const hire = this.owned(buyer, id);
     assert(
-      buyer.expires_at_ms > this.now() &&
+      buyer.expires_at_ms > this.nowMs("BULL_HIRE_ORIGIN_DENIED", 403) &&
         buyer.room_ids.includes(hire.origin_room_id) &&
         buyer.scopes.includes("commissions:request"),
       "BULL_HIRE_ORIGIN_DENIED",

@@ -135,6 +135,8 @@ async function fixture(role: "buyer" | "seller" = "buyer", profile: CircleHumanP
     activate(value: boolean) { active = value; nativeActive = value; },
     newSession() { sessionRef = "new-session"; },
     expire() { now = quote.expires_at_seconds * 1000; },
+    setNow(value: number) { now = value; },
+    get wallets() { return wallets!; },
     afterCall(fn: typeof afterCall) { afterCall = fn; },
     afterNativeChallenge(fn: typeof afterNativeChallenge) { afterNativeChallenge = fn; },
     loseSignReply() { loseSignReply = true; }, loseApproveReply() { loseApproveReply = true; },
@@ -352,6 +354,64 @@ describe("Circle original native Bull order consent", () => {
   it("does not use a testnet enrollment for native mainnet commercial consent", async () => {
     const f = await fixture("buyer", "EVM-TESTNET");
     await expect(f.flow.create("session", f.input)).rejects.toThrow("CIRCLE_HUMAN_WALLET_MAINNET_REQUIRED");
+    expect(f.signPosts()).toHaveLength(0);
+  });
+  it("maps malformed input and malformed bound enrollment to DomainError instead of raw ZodError", async () => {
+    const f = await fixture();
+    const badInput = { ...f.input, role: "arbiter" } as unknown as typeof f.input;
+    await expect(f.flow.create("session", badInput)).rejects.toMatchObject({
+      code: "BULL_CIRCLE_ORDER_CONSENT_ORIGINAL_REQUIRED",
+      status: 409,
+    });
+    await expect(f.flow.status("session", badInput)).rejects.toMatchObject({
+      code: "BULL_CIRCLE_ORDER_CONSENT_ORIGINAL_REQUIRED",
+      status: 409,
+    });
+    const badWallets = {
+      withVerifiedBoundSession: async (_subject: string, fn: (bound: any) => Promise<unknown>) =>
+        fn({
+          enrollment: { ownerId: "owner-1", projectId: "project-1", walletAddress: "not-an-address" },
+          credentials: { userToken: "tok", encryptionKey: "key" },
+          assertCurrent: () => undefined,
+          refresh: async () => undefined,
+        }),
+    } as any;
+    const flowWithBadEnrollment = new CircleHumanBullOrderConsent(
+      f.sql,
+      fn => f.sql.transaction(fn),
+      badWallets,
+      f.native,
+      () => 1_000,
+    );
+    await expect(flowWithBadEnrollment.create("session", f.input)).rejects.toMatchObject({
+      code: "BULL_CIRCLE_ORDER_CONSENT_NATIVE_BINDING_MISMATCH",
+      status: 409,
+    });
+    await expect(flowWithBadEnrollment.status("session", f.input)).rejects.toMatchObject({
+      code: "BULL_CIRCLE_ORDER_CONSENT_NATIVE_BINDING_MISMATCH",
+      status: 409,
+    });
+  });
+  it("fails closed on non-positive, non-integer, or throwing clocks in unexpired check", async () => {
+    const f = await fixture();
+    for (const badNow of [0, -1, Number.NEGATIVE_INFINITY, Number.NaN, 1.5]) {
+      f.setNow(badNow);
+      await expect(f.flow.create("session", f.input)).rejects.toMatchObject({
+        code: "BULL_CIRCLE_ORDER_CONSENT_EXPIRED",
+        status: 409,
+      });
+    }
+    const throwingFlow = new CircleHumanBullOrderConsent(
+      f.sql,
+      fn => f.sql.transaction(fn),
+      f.wallets,
+      f.native,
+      () => { throw new Error("clock unavailable"); },
+    );
+    await expect(throwingFlow.create("session", f.input)).rejects.toMatchObject({
+      code: "BULL_CIRCLE_ORDER_CONSENT_EXPIRED",
+      status: 409,
+    });
     expect(f.signPosts()).toHaveLength(0);
   });
 });

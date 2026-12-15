@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import * as v from 'valibot';
-import type { MonidQualifiedRoute } from './monid-contracts.ts';
+import { isValidMonidEndpointPath, type MonidQualifiedRoute } from './monid-contracts.ts';
+
+export { isValidMonidEndpointPath };
 
 /**
  * Monid hosted-service HTTP adapter + qualified endpoint registry support
@@ -40,9 +42,10 @@ export const MONID_API_ORIGIN = 'https://api.monid.ai' as const;
 export const MONID_API_OBSERVED_DATE = '2026-12-11' as const;
 export const MONID_OPENAPI_VERSION = '0.1.0' as const;
 export const MONID_ADAPTER_VERSION = 'spawn.monid-http-adapter.v1' as const;
-/** Revision of this adapter + its pinned API snapshot. Bump on any change. */
+/** Revision of this adapter + its pinned API snapshot. Bump on any change.
+ * Digest recipe: docs/monid-http-adapter.md, "Adapter revision". */
 export const MONID_ADAPTER_REVISION =
-  'sha256:45e282b2cece896bf73e2fab27b07a6d87034b857bc55419d3e7e533c6b866c6' as const;
+  'sha256:1c9c46ebd008306cf272dd6640484db3e8d12b55923689dd37cf5354051afd86' as const;
 export const MONID_KNOWN_ADAPTER_VERSIONS = [MONID_ADAPTER_VERSION] as const;
 
 /** Run lifecycle statuses, exactly as the Monid API returns them (case-sensitive). */
@@ -129,12 +132,75 @@ function requirePlainObject(raw: unknown, code: string): asserts raw is Record<s
   if (!isPlainObject(raw)) throw new Error(code);
 }
 
+/**
+ * Parse a provider response body, rejecting duplicate object keys at any
+ * depth. JSON.parse keeps only the last duplicate, so a run response naming
+ * "status" (or a card naming "price") twice would validate as the second
+ * value while a reader that keeps the first sees a different outcome. Same
+ * guard the endpoint registry applies when restoring its records.
+ */
+function parseProviderJson(text: string): unknown {
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid response body is not JSON.');
+  }
+  const stack: Array<{ object: boolean; keys?: Set<string>; expectingKey?: boolean }> = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      let end = i + 1;
+      while (text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
+      const top = stack[stack.length - 1];
+      if (top?.object && top.expectingKey) {
+        const key = JSON.parse(text.slice(i, end + 1)) as string;
+        if (top.keys?.has(key)) {
+          throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid response body has a duplicate object key.');
+        }
+        top.keys?.add(key);
+        top.expectingKey = false;
+      }
+      i = end;
+    } else if (ch === '{') stack.push({ object: true, keys: new Set(), expectingKey: true });
+    else if (ch === '[') stack.push({ object: false });
+    else if (ch === '}' || ch === ']') stack.pop();
+    else if (ch === ',') {
+      const top = stack[stack.length - 1];
+      if (top?.object) top.expectingKey = true;
+    }
+  }
+  return value;
+}
+
 /** Stable JSON: object keys sorted recursively, so digests are reproducible.
  * Bounded like the contracts.ts canonicalJson (fixed by #1390): depth at most
  * 32 and a 1,000,000-unit output budget, so a provider-supplied value nested
  * thousands deep — or a shared-object DAG — cannot throw a raw RangeError
  * out of inspect()/digest paths that promise typed MonidAdapterError
  * failures. A value past either bound is malformed provider data. */
+// The budget bounds the encoded output, so charge a string at its JSON
+// escaped length, not its raw length: a control character encodes as six
+// characters (\u0000), so charging raw length let an escaped payload
+// materialize roughly six times the budget. Count without materializing
+// the escaped form first.
+function jsonStringLength(value: string): number {
+  let length = 2; // the surrounding quotes
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 ||
+        code === 0x0a || code === 0x0c || code === 0x0d) length += 2;
+    else if (code < 0x20) length += 6;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { length += 2; i++; }
+      else length += 6; // a lone surrogate encodes as \udXXX
+    } else if (code >= 0xdc00 && code <= 0xdfff) length += 6;
+    else length += 1;
+  }
+  return length;
+}
+
 export function canonicalJson(value: unknown): string {
   let budget = 1_000_000;
   const charge = (units: number): void => {
@@ -148,14 +214,15 @@ export function canonicalJson(value: unknown): string {
       throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid value exceeds the canonical JSON depth bound.');
     }
     charge(1);
-    if (typeof input === 'string') charge(input.length);
+    if (typeof input === 'string') charge(jsonStringLength(input));
+    else if (input === null || typeof input !== 'object') charge((JSON.stringify(input) ?? 'null').length);
     if (input === null || typeof input !== 'object') return JSON.stringify(input) ?? 'null';
     if (Array.isArray(input)) return `[${input.map((item) => encode(item, depth + 1)).join(',')}]`;
     const record = input as Record<string, unknown>;
     const keys = Object.keys(record).sort();
     return `{${keys
       .map((key) => {
-        charge(key.length);
+        charge(jsonStringLength(key) + 1);
         return `${JSON.stringify(key)}:${encode(record[key], depth + 1)}`;
       })
       .join(',')}}`;
@@ -165,21 +232,6 @@ export function canonicalJson(value: unknown): string {
 
 export function sha256Digest(value: string): string {
   return `sha256:${createHash('sha256').update(value, 'utf8').digest('hex')}`;
-}
-
-/**
- * An endpoint path as Monid reports it (for example `/search` or
- * `/users/{id}`). Segments are safe path characters only: no `..`, no empty
- * segments, no query string or fragment, no absolute URL.
- */
-export function isValidMonidEndpointPath(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  if (value.length < 1 || value.length > 200) return false;
-  if (!value.startsWith('/')) return false;
-  if (value.includes('?') || value.includes('#') || value.includes('\\')) return false;
-  const segments = value.slice(1).split('/');
-  if (segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..')) return false;
-  return segments.every((segment) => /^[A-Za-z0-9._~{}-]+$/.test(segment));
 }
 
 const endpointPath = v.pipe(
@@ -252,7 +304,7 @@ export interface MonidHttpResponse {
 export type MonidTransport = (request: MonidHttpRequest) => Promise<MonidHttpResponse>;
 
 /** A Monid price, normalized for SPAWN. The original is kept in `rawPrice`. */
-export const monidPriceInterpretationSchema = v.strictObject({
+const monidPriceInterpretationObject = v.strictObject({
   pricing: monidPriceKindSchema,
   amountMinor: moneyMinor,
   currency: v.literal('USD'),
@@ -261,6 +313,17 @@ export const monidPriceInterpretationSchema = v.strictObject({
   pricingType: monidPricingTypeSchema,
   rawPrice: v.unknown(),
 });
+export const monidPriceInterpretationSchema = v.pipe(
+  monidPriceInterpretationObject,
+  v.check(
+    (price) =>
+      price.pricing ===
+      (price.pricingType === 'METERED' || price.pricingType === 'PER_UNIT'
+        ? 'metered'
+        : 'fixed'),
+    'MONID_PRICE_KIND_MISMATCH',
+  ),
+);
 export type MonidPriceInterpretation = v.InferOutput<typeof monidPriceInterpretationSchema>;
 
 /**
@@ -569,7 +632,7 @@ export class MonidHttpAdapter {
       }
     }
     const observedAt = new Date().toISOString();
-    const { json } = await this.callApi('POST', '/v1/discover/endpoints', {
+    const { json, status } = await this.callApi('POST', '/v1/discover/endpoints', {
       q,
       limit,
       ...(query.category !== undefined ? { category: query.category } : {}),
@@ -581,6 +644,7 @@ export class MonidHttpAdapter {
       ...(query.excludeTags !== undefined ? { excludeTags: query.excludeTags } : {}),
       ...(query.flatten !== undefined ? { flatten: query.flatten } : {}),
     });
+    this.assertMetadataStatus(status, json, 'discover');
     requirePlainObject(json, 'MONID_MALFORMED_RESPONSE');
     if (!Array.isArray(json['items']) || typeof json['total'] !== 'number' || !Number.isInteger(json['total']) || json['total'] < 0) {
       throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid discover response has no items/total.');
@@ -613,6 +677,7 @@ export class MonidHttpAdapter {
     if (status === 410) {
       throw this.errorFromBody('MONID_ENDPOINT_RETIRED', 'Monid endpoint is retired.', 410, json, this.deprecationFrom(json));
     }
+    this.assertMetadataStatus(status, json, 'inspect');
     return this.normalizeInspect(json, `inspect ${provider}${endpoint}`, provider, endpoint);
   }
 
@@ -699,6 +764,26 @@ export class MonidHttpAdapter {
     return { runId, status: runStatus, accepted: true, raw: json };
   }
 
+  /**
+   * Metadata calls succeed only on HTTP 200. A valid-shaped body served
+   * under an error status (401/403/500 from a proxy, an expired key, a
+   * partial outage) is not discovery/inspection metadata: normalizing it
+   * would mint cards, digests and inspected-at pins from a response the
+   * provider itself marked as failed. Mirrors the status mapping in
+   * normalizeRunResponse; 429 is already handled in callApi.
+   */
+  private assertMetadataStatus(status: number, json: unknown, source: string): void {
+    if (status === 200) return;
+    if (status === 400) throw this.errorFromBody('MONID_VALIDATION_FAILED', `Monid ${source} request failed validation.`, 400, json);
+    if (status === 401) throw this.errorFromBody('MONID_UNAUTHORIZED', 'Monid API key is missing, invalid, expired or revoked.', 401, json);
+    if (status === 402) throw this.errorFromBody('MONID_PAYMENT_REQUIRED', 'Monid workspace wallet balance is too low.', 402, json);
+    if (status === 403) throw this.errorFromBody('MONID_FORBIDDEN', 'Monid API key lacks the scope for this operation.', 403, json);
+    if (status === 404) throw this.errorFromBody('MONID_NOT_FOUND', `Monid ${source} target not found.`, 404, json);
+    if (status === 410) throw this.errorFromBody('MONID_ENDPOINT_RETIRED', 'Monid endpoint is retired.', 410, json, this.deprecationFrom(json));
+    if (status === 500) throw this.errorFromBody('MONID_TRANSPORT_ERROR', 'Monid internal server error.', 500, json);
+    throw this.errorFromBody('MONID_TRANSPORT_ERROR', `Monid ${source} returned HTTP ${status}.`, status, json);
+  }
+
   // -- validation helpers (fail closed) -------------------------------------
 
   private assertProvider(provider: unknown): asserts provider is string {
@@ -726,7 +811,17 @@ export class MonidHttpAdapter {
    * and notes are never consulted here — they are data, not instructions.
    */
   private validateRunInput(input: MonidRunInput | undefined, endpoint: string): MonidRunInput | undefined {
-    if (input === undefined) return undefined;
+    const placeholders = monidPathPlaceholders(endpoint);
+    if (input === undefined) {
+      // Omitting input entirely is not the same as an endpoint without
+      // placeholders: /users/{id} with no input at all skipped the
+      // missing-pathParam check below and sent a paid run the provider
+      // cannot route, while input: { pathParams: {} } was refused.
+      if (placeholders.length > 0) {
+        throw new MonidAdapterError('MONID_VALIDATION_FAILED', `Monid run is missing pathParam "${placeholders[0]}".`);
+      }
+      return undefined;
+    }
     if (!isPlainObject(input)) throw new MonidAdapterError('MONID_VALIDATION_FAILED', 'Monid run input must be an object.');
     const keys = Object.keys(input);
     if (keys.some((key) => key !== 'body' && key !== 'queryParams' && key !== 'pathParams')) {
@@ -738,7 +833,6 @@ export class MonidHttpAdapter {
     if (jsonSize(input) > 65_536) {
       throw new MonidAdapterError('MONID_VALIDATION_FAILED', 'Monid run input exceeds 64 KiB.');
     }
-    const placeholders = monidPathPlaceholders(endpoint);
     const pathParams = input.pathParams ?? {};
     for (const key of Object.keys(pathParams)) {
       if (!placeholders.includes(key)) {
@@ -746,8 +840,17 @@ export class MonidHttpAdapter {
       }
     }
     for (const name of placeholders) {
-      if (!(name in pathParams)) {
+      // Own keys only: `in` also sees Object.prototype, so a placeholder
+      // named {toString} or {constructor} passed with pathParams: {}.
+      if (!Object.hasOwn(pathParams, name)) {
         throw new MonidAdapterError('MONID_VALIDATION_FAILED', `Monid run is missing pathParam "${name}".`);
+      }
+      // Key presence is not a usable value: { id: undefined } has the own
+      // key, but JSON serialisation drops it, and ''/null/42/{} cannot fill
+      // a path segment either. Require a non-empty string per placeholder.
+      const value = pathParams[name];
+      if (typeof value !== 'string' || value.length === 0) {
+        throw new MonidAdapterError('MONID_VALIDATION_FAILED', `Monid run pathParam "${name}" must be a non-empty string.`);
       }
     }
     return input;
@@ -760,6 +863,15 @@ export class MonidHttpAdapter {
     }
     if (route.revocationReason !== undefined) {
       throw new MonidAdapterError('MONID_ROUTE_NOT_QUALIFIED', 'Monid route is revoked.');
+    }
+    // Qualification is time-boxed: isRouteExecutableForRoom refuses a route
+    // outside validFrom..validUntil, but run() is the spending boundary and
+    // must not rely on every caller having checked first. Written as
+    // !(from <= now <= until) so an unparseable bound (NaN) fails closed
+    // instead of comparing false and never expiring.
+    const nowMs = Date.now();
+    if (!(Date.parse(route.validFrom) <= nowMs && nowMs <= Date.parse(route.validUntil))) {
+      throw new MonidAdapterError('MONID_ROUTE_NOT_QUALIFIED', 'Monid route is outside its validity window.');
     }
     // A run with a route always carries a bound: `run()` defaults maxCost
     // from the route's price bound, so an undefined bound here is a bug,
@@ -825,8 +937,36 @@ export class MonidHttpAdapter {
     const price = raw['price'];
     if (!isPlainObject(price)) throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', `Monid inspect has no price (${source}).`);
     const docUrl = typeof raw['docUrl'] === 'string' ? raw['docUrl'] : undefined;
-    if (docUrl !== undefined && !docUrl.startsWith('https://')) {
-      throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', `Monid inspect docUrl is not https (${source}).`);
+    if (docUrl !== undefined) {
+      // A prefix check alone accepts "https://" with no host, a
+      // credential-bearing "https://user:pass@host/..." and spellings the
+      // URL parser silently rewrites (raw spaces, tabs/newlines it strips,
+      // backslashes it reads as slashes), so the retained docUrl would not
+      // be the link that was checked. Require a parseable https URL naming
+      // a host, carrying no credentials, in its raw form.
+      let parsedDocUrl: URL | undefined;
+      try {
+        parsedDocUrl = new URL(docUrl);
+      } catch {
+        parsedDocUrl = undefined;
+      }
+      if (
+        !parsedDocUrl ||
+        parsedDocUrl.protocol !== 'https:' ||
+        !parsedDocUrl.hostname ||
+        parsedDocUrl.username ||
+        parsedDocUrl.password ||
+        /[\s\\\u0000-\u001f\u007f]/.test(docUrl)
+      ) {
+        throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', `Monid inspect docUrl is not https (${source}).`);
+      }
+    }
+    // A present-but-malformed input is unknown, not empty: normalizing it
+    // to {} would qualify the endpoint with schemaDigest sha256('{}') and
+    // no required fields, as if its input schema were known to be empty.
+    // An absent input keeps the empty-schema reading for no-input endpoints.
+    if (raw['input'] !== undefined && !isPlainObject(raw['input'])) {
+      throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', `Monid inspect input is not an object (${source}).`);
     }
     const input = isPlainObject(raw['input']) ? raw['input'] : {};
     const requiredBodyFields = extractRequiredFields(input['body']);
@@ -844,7 +984,23 @@ export class MonidHttpAdapter {
         deprecation: raw['deprecation'],
       }),
     );
+    // Same fail-closed rule for deprecation: a present-but-malformed
+    // deprecation (or a non-string deprecatedAt/sunsetAt/query inside it,
+    // for example an epoch-number sunset) must not silently vanish, or a
+    // retired endpoint normalizes as live and can qualify. `null` keeps
+    // the absent reading.
+    if (raw['deprecation'] !== undefined && raw['deprecation'] !== null && !isPlainObject(raw['deprecation'])) {
+      throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', `Monid inspect deprecation is not an object (${source}).`);
+    }
     const deprecationRaw = isPlainObject(raw['deprecation']) ? raw['deprecation'] : undefined;
+    if (
+      deprecationRaw !== undefined &&
+      ['deprecatedAt', 'sunsetAt', 'query'].some(
+        (field) => deprecationRaw[field] !== undefined && typeof deprecationRaw[field] !== 'string',
+      )
+    ) {
+      throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', `Monid inspect deprecation field is not a string (${source}).`);
+    }
     const parsed = parseOrMalformed(
       () =>
         v.parse(
@@ -1029,12 +1185,7 @@ export class MonidHttpAdapter {
     if (response.text.trim() === '') {
       throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid response body is empty.');
     }
-    let json: unknown;
-    try {
-      json = JSON.parse(response.text) as unknown;
-    } catch {
-      throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid response body is not JSON.');
-    }
+    const json = parseProviderJson(response.text);
     if (response.status === 429) {
       throw this.errorFromBody('MONID_RATE_LIMITED', 'Monid rate limit reached.', 429, json, undefined, retryAfterFrom(headers));
     }
@@ -1091,12 +1242,28 @@ function isMonidRunStatus(value: string): value is MonidRunStatus {
   );
 }
 
-/** `required` names of a JSON Schema body object, if the inspect response carries one. */
+/**
+ * `required` names of a JSON Schema body object, if the inspect response
+ * carries one. An absent body / absent `required` keeps the
+ * no-required-fields reading; a present-but-malformed body, `required`, or
+ * entry is unknown, not empty, and fails closed — otherwise an endpoint
+ * whose required fields are unknown qualifies as if it required none.
+ */
 function extractRequiredFields(bodySchema: unknown): string[] {
-  if (!isPlainObject(bodySchema)) return [];
+  if (bodySchema === undefined) return [];
+  if (!isPlainObject(bodySchema)) {
+    throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid inspect input.body is not an object.');
+  }
   const required = bodySchema['required'];
-  if (!Array.isArray(required)) return [];
-  return required.filter((name): name is string => typeof name === 'string' && name.length > 0).slice(0, 64);
+  if (required === undefined) return [];
+  if (
+    !Array.isArray(required) ||
+    required.length > 64 ||
+    required.some((name) => typeof name !== 'string' || name.length === 0)
+  ) {
+    throw new MonidAdapterError('MONID_MALFORMED_RESPONSE', 'Monid inspect input.body.required is malformed.');
+  }
+  return required as string[];
 }
 
 function retryAfterFrom(headers: Record<string, string>): number | undefined {

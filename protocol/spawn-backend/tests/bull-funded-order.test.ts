@@ -799,4 +799,104 @@ describe("funded Bull order through the scoped conversation router", () => {
     }
   });
 
+  it("maps malformed approvals, receipts, deliveries, reviews, and terminal evidence to DomainError and records evidence_mismatch", async () => {
+    const order = await reserve(),
+      id = order.terms.order_id;
+    expect(() =>
+      journal.reserve(order.terms, {
+        ...order.approvals,
+        buyer: { ...order.approvals.buyer, order_digest: "bad-digest" },
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        code: "BULL_ORDER_APPROVAL_MISMATCH",
+        status: 403,
+      }),
+    );
+
+    journal.bindFundingTransaction(id, fundingTx);
+    await expect(
+      journal.confirmFunding(id, async () => ({
+        ...lock,
+        transaction_hash: "not-a-hash",
+      })),
+    ).rejects.toMatchObject({
+      code: "BULL_ORIGINAL_FUNDING_REQUIRED",
+      status: 409,
+    });
+
+    await journal.confirmFunding(id, async () => lock);
+    await expect(
+      journal.admitWork(
+        id,
+        async () => ({ ...lock, block_number: -1 }),
+        () => id,
+      ),
+    ).rejects.toMatchObject({
+      code: "BULL_CURRENT_LOCK_REQUIRED",
+      status: 409,
+    });
+
+    await journal.admitWork(
+      id,
+      async () => lock,
+      () => id,
+    );
+    expect(() =>
+      journal.recordDelivery(id, { ...delivery, revision: 0 }),
+    ).toThrow(
+      expect.objectContaining({
+        code: "INVALID_EXTERNAL_REQUEST",
+        status: 422,
+      }),
+    );
+
+    journal.recordDelivery(id, delivery);
+    expect(() =>
+      journal.recordReview(id, {
+        ...review(order),
+        order_digest: "not-a-digest",
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        code: "INVALID_EXTERNAL_REQUEST",
+        status: 422,
+      }),
+    );
+
+    journal.recordReview(id, review(order));
+    journal.planSettlement(id, "release", releaseTx);
+    await expect(
+      journal.confirmSettlement(id, async () => ({
+        ...terminal(order, "release"),
+        transaction_hash: "not-a-hash",
+      })),
+    ).rejects.toMatchObject({
+      code: "BULL_TERMINAL_MISMATCH",
+      status: 409,
+    });
+    expect(journal.read(id)?.settlement_check).toBe("evidence_mismatch");
+  });
+
+  it("fails closed on non-positive, non-integer, or throwing clocks across order lifecycle checks", async () => {
+    const order = await reserve(),
+      id = order.terms.order_id;
+    for (const badNow of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      now = badNow;
+      expect(() => journal.bindFundingTransaction(id, fundingTx)).toThrow(
+        expect.objectContaining({ code: "BULL_ORDER_EXPIRED", status: 409 }),
+      );
+    }
+    const throwingJournal = new BullFundedOrderStore(
+      sql,
+      (fn) => sql.transaction(fn),
+      () => {
+        throw new Error("clock unavailable");
+      },
+    );
+    expect(() => throwingJournal.bindFundingTransaction(id, fundingTx)).toThrow(
+      expect.objectContaining({ code: "BULL_ORDER_EXPIRED", status: 409 }),
+    );
+  });
+
 });

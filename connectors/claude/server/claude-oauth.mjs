@@ -133,6 +133,72 @@ function parseMetadataJson(text) {
   return value;
 }
 
+// The metadata body is decoded as UTF-8 below whatever its label claims,
+// so the label must actually say JSON in UTF-8: application/json or a
+// +json structured suffix, with no non-UTF-8 charset. A prefix match that
+// stops at a word boundary lets application/json-foo through, and never
+// looking at parameters lets charset=utf-16 (or a malformed/repeated
+// parameter another parser reads differently) through — the same parser
+// differential the external-work and commissioning JSON readers refuse
+// (isJsonMediaType / isUtf8JsonContentType). RFC 9110 section 5.6.2: a
+// parameter is name "=" (token / quoted-string), names case-insensitive;
+// malformed or repeated parameters fail closed instead of being skipped.
+// Spelled out here because this module must stay framework-free.
+const PARAM_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const PARAM_QUOTED = /^"(?:[\t !#-\[\]-~\u0080-\u00ff]|\\[\t !-~\u0080-\u00ff])*"$/;
+
+function isJsonMetadataContentType(header) {
+  if (!header) return false;
+  const parts = [];
+  let current = "";
+  let inQuotes = false;
+  for (let index = 0; index < header.length; index++) {
+    const character = header[index];
+    if (inQuotes && character === "\\") {
+      if (index + 1 >= header.length) return false;
+      current += character + header[++index];
+      continue;
+    }
+    if (character === '"') inQuotes = !inQuotes;
+    if (character === ";" && !inQuotes) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += character;
+  }
+  if (inQuotes) return false;
+  parts.push(current);
+  const [mediaType, ...params] = parts;
+  if (!/^application\/([a-z0-9][\w.-]*\+)?json$/.test(mediaType.trim().toLowerCase())) return false;
+  const seenParams = new Set();
+  for (const param of params) {
+    const trimmed = param.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) return false;
+    const key = trimmed.slice(0, eq).trim().toLowerCase();
+    const rawValue = trimmed.slice(eq + 1).trim();
+    if (!PARAM_TOKEN.test(key) || seenParams.has(key)) return false;
+    seenParams.add(key);
+    if (!PARAM_TOKEN.test(rawValue) && !PARAM_QUOTED.test(rawValue)) return false;
+    if (key !== "charset") continue;
+    let value = rawValue;
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1).replace(/\\(.)/g, "$1");
+    }
+    if (!value) return false;
+    let encoding;
+    try {
+      encoding = new TextDecoder(value).encoding;
+    } catch {
+      return false;
+    }
+    if (encoding !== "utf-8") return false;
+  }
+  return true;
+}
+
 function trimTrailingSlash(value) {
   return value.length > 1 && value.endsWith("/") ? value.slice(0, -1) : value;
 }
@@ -212,17 +278,71 @@ function isLoopbackRedirect(uri) {
 
 function parseMaxAge(cacheControl) {
   if (!cacheControl) return null;
-  // no-cache (RFC 9111 §5.2.2.4) forbids reusing the stored response
-  // without successful validation; this cache keeps no validator, so the
-  // only compliant reuse is none — refetch, like no-store, even when a
-  // max-age rides along.
-  if (/\bno-(?:store|cache)\b/i.test(cacheControl)) return 0;
-  // Anchor on a directive boundary: s-maxage is the shared-cache lifetime,
-  // not this client's max-age, and /\bmax-age/ matches inside it, so
-  // "s-maxage=86400, max-age=120" cached the client metadata for a day
-  // instead of two minutes.
-  const match = /(?:^|,)\s*max-age\s*=\s*(\d+)/i.exec(cacheControl);
-  return match ? Number(match[1]) * 1000 : null;
+  // Split the directive list on commas outside quoted-strings: a quoted
+  // value may itself contain commas and directive-looking text
+  // (private="Set-Cookie, max-age=86400"), which is that directive's
+  // value, not a cache directive. An unterminated quote makes the list
+  // ambiguous, so nothing is cached.
+  const directives = [];
+  let current = "";
+  let inQuotes = false;
+  for (let index = 0; index < cacheControl.length; index++) {
+    const character = cacheControl[index];
+    if (inQuotes && character === "\\" && index + 1 < cacheControl.length) {
+      current += character + cacheControl[++index];
+      continue;
+    }
+    if (character === '"') inQuotes = !inQuotes;
+    if (character === "," && !inQuotes) {
+      directives.push(current);
+      current = "";
+      continue;
+    }
+    current += character;
+  }
+  if (inQuotes) return 0;
+  directives.push(current);
+  let maxAge = null;
+  for (const directive of directives) {
+    const trimmed = directive.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    const name = (eq === -1 ? trimmed : trimmed.slice(0, eq)).trim().toLowerCase();
+    // no-cache (RFC 9111 §5.2.2.4) forbids reusing the stored response
+    // without successful validation; this cache keeps no validator, so
+    // the only compliant reuse is none — refetch, like no-store, even
+    // when a max-age rides along. The name must be the whole directive:
+    // s-maxage is the shared-cache lifetime, not this client's max-age,
+    // so "s-maxage=86400, max-age=120" is two minutes, not a day.
+    if (name === "no-store" || name === "no-cache") return 0;
+    if (name !== "max-age") continue;
+    const value = eq === -1 ? "" : trimmed.slice(eq + 1).trim();
+    // max-age is delta-seconds, bare digits: reading the digit prefix
+    // of "86400junk" or "86400.5" would cache for a day the origin
+    // never granted, so a malformed value caches nothing.
+    if (!/^\d+$/.test(value)) return 0;
+    // Combined Cache-Control fields can repeat the directive; the
+    // shortest stated lifetime wins, so a later max-age=0 is not
+    // overridden by an earlier day.
+    const seconds = Number(value);
+    maxAge = maxAge === null ? seconds : Math.min(maxAge, seconds);
+  }
+  return maxAge === null ? null : maxAge * 1000;
+}
+
+// The Age header (RFC 9111 §5.1) is how long an intermediary cache has
+// already held the response, and the corrected age (§5.3) counts against
+// the freshness lifetime: a document that arrives with Age at or past its
+// max-age is already stale, so caching it for another full max-age trusts
+// a rotated redirect_uris list past the lifetime the origin granted — the
+// same staleness the no-cache handling above refuses. Age is
+// delta-seconds, bare digits like max-age; a malformed value leaves the
+// age unknown, so nothing is cached rather than assuming zero.
+function parseAgeMs(age) {
+  if (age === null) return 0;
+  const value = age.trim();
+  if (!/^\d+$/.test(value)) return Infinity;
+  return Number(value) * 1000;
 }
 
 /**
@@ -384,7 +504,24 @@ export function createClaudeOAuth(config = {}) {
 
   /** True when client_id is a URL to resolve as a CIMD, not a registered ID like `claude`. */
   function isMetadataClientId(clientId) {
-    return typeof clientId === "string" && clientId.startsWith("https://");
+    if (typeof clientId !== "string") return false;
+    // Gate on the parsed URL, not a literal "https://" prefix: spellings
+    // the URL parser normalizes onto a CIMD URL (uppercase scheme,
+    // surrounding whitespace, backslashes, http) are URL variants the
+    // README refuses before any fetch, not the pre-registered `claude`
+    // client. Routing them into checkClientIdUrl raises the
+    // non-redirectable invalid_client there instead of returning null
+    // and handing a CIMD-shaped ID to the host path unchecked.
+    try {
+      const { protocol } = new URL(clientId);
+      return protocol === "https:" || protocol === "http:";
+    } catch {
+      // An unparseable http:/https:-shaped ID (broken port or host) is
+      // still a URL attempt, not the pre-registered client: route it
+      // into checkClientIdUrl, which refuses it as invalid_client,
+      // instead of returning null to the host path.
+      return /^https?:/i.test(clientId.trim());
+    }
   }
 
   function checkClientIdUrl(clientId) {
@@ -417,7 +554,11 @@ export function createClaudeOAuth(config = {}) {
     if ("client_secret" in doc || "client_secret_expires_at" in doc) {
       throw new OAuthError("invalid_client", "Client metadata must not carry a secret");
     }
-    const authMethod = doc.token_endpoint_auth_method ?? "none";
+    // Present-but-null is a declared value, not an absent one (the rule
+    // the scope check below already applies): only an omitted field takes
+    // the default, so a null grant/response/auth-method declaration is
+    // refused by the shape checks instead of silently widening to it.
+    const authMethod = doc.token_endpoint_auth_method === undefined ? "none" : doc.token_endpoint_auth_method;
     if (authMethod !== "none") {
       throw new OAuthError("invalid_client", "Only public clients (token_endpoint_auth_method none) are accepted");
     }
@@ -432,7 +573,7 @@ export function createClaudeOAuth(config = {}) {
     if (allowedRedirects.length === 0) {
       throw new OAuthError("invalid_client", "None of the client's redirect_uris are allowed for SPAWN");
     }
-    const grantTypes = doc.grant_types ?? ["authorization_code"];
+    const grantTypes = doc.grant_types === undefined ? ["authorization_code"] : doc.grant_types;
     if (!Array.isArray(grantTypes) || !grantTypes.includes("authorization_code")) {
       throw new OAuthError("invalid_client", "Client must use the authorization_code grant");
     }
@@ -442,7 +583,7 @@ export function createClaudeOAuth(config = {}) {
     )) {
       throw new OAuthError("invalid_client", "Client asks for an unsupported grant type");
     }
-    const responseTypes = doc.response_types ?? ["code"];
+    const responseTypes = doc.response_types === undefined ? ["code"] : doc.response_types;
     if (!Array.isArray(responseTypes) || !responseTypes.includes("code") || responseTypes.some((t) => t !== "code")) {
       throw new OAuthError("invalid_client", "Client must use response_type code");
     }
@@ -489,8 +630,7 @@ export function createClaudeOAuth(config = {}) {
       throw new OAuthError("invalid_client", "Could not fetch client metadata");
     }
     if (!response.ok) throw new OAuthError("invalid_client", `Client metadata returned HTTP ${response.status}`);
-    const type = response.headers.get("content-type") ?? "";
-    if (!/^application\/([\w.+-]+\+)?json\b/i.test(type)) {
+    if (!isJsonMetadataContentType(response.headers.get("content-type"))) {
       throw new OAuthError("invalid_client", "Client metadata is not JSON");
     }
     const declared = Number(response.headers.get("content-length"));
@@ -529,7 +669,17 @@ export function createClaudeOAuth(config = {}) {
       if (!complete) void reader.cancel().catch(() => {});
       reader.releaseLock();
     }
-    const text = new TextDecoder().decode(bytes.subarray(0, length));
+    // Fatal decoding: the default TextDecoder rewrites invalid bytes to
+    // U+FFFD, so a body that is not UTF-8 at all would resolve as a
+    // mutated document (a replacement character inside a string keeps
+    // the JSON parseable) instead of being refused. Every other
+    // external JSON reader in the tree decodes with fatal: true.
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length));
+    } catch {
+      throw new OAuthError("invalid_client", "Client metadata is not valid UTF-8");
+    }
     let doc;
     try {
       doc = parseMetadataJson(text);
@@ -537,8 +687,15 @@ export function createClaudeOAuth(config = {}) {
       throw new OAuthError("invalid_client", "Client metadata is not valid JSON");
     }
     const maxAge = parseMaxAge(response.headers.get("cache-control"));
-    const ttl =
-      maxAge == null ? CIMD_TTL_DEFAULT_MS : maxAge === 0 ? 0 : Math.min(Math.max(maxAge, CIMD_TTL_MIN_MS), CIMD_TTL_MAX_MS);
+    // Only the freshness the intermediary has not already spent remains,
+    // whether the lifetime came from max-age or the local default; a
+    // remainder of zero (already stale, or max-age=0/no-store/no-cache
+    // above) caches nothing. When Age was counted, the remainder is the
+    // exact freshness left, so the minimum TTL must not floor it back up
+    // past that lifetime; the bounds still apply when no Age was sent.
+    const ageHeader = response.headers.get("age");
+    const remaining = (maxAge ?? CIMD_TTL_DEFAULT_MS) - parseAgeMs(ageHeader);
+    const ttl = remaining <= 0 ? 0 : ageHeader === null ? Math.min(Math.max(remaining, CIMD_TTL_MIN_MS), CIMD_TTL_MAX_MS) : Math.min(remaining, CIMD_TTL_MAX_MS);
     return { doc, ttl };
   }
 
@@ -620,7 +777,17 @@ export function createClaudeOAuth(config = {}) {
     if (resource != null && !isAcceptedResource(resource)) {
       throw fail("invalid_target", "resource is not this MCP server");
     }
-    const requested = parseScope(params.get("scope"));
+    const scopeParam = params.get("scope");
+    const requested = parseScope(scopeParam);
+    // An absent scope takes the client default, but a present scope that
+    // parses to no token ("", blanks) declares no usable scope at all --
+    // RFC 6749 section 3.3 requires at least one scope-token. Reading it
+    // as absent would widen a request that declared nothing to the full
+    // client scope set, the same empty-declaration widening
+    // checkMetadataDocument already refuses for the client document.
+    if (scopeParam != null && requested.length === 0) {
+      throw fail("invalid_scope", "scope declares no scopes");
+    }
     const scopes = requested.length > 0 ? requested : [...client.scopes];
     const outside = scopes.filter((s) => !client.scopes.includes(s));
     if (outside.length > 0) throw fail("invalid_scope", `Scopes not available to this client: ${outside.join(" ")}`);

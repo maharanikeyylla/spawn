@@ -125,6 +125,24 @@ test('rejects unknown scopes, wildcards, non-loopback HTTP, query/hash/userinfo,
       uri,
     );
   }
+  // Port 0 is reserved and unreachable: an https redirect or docs URL
+  // naming it can never be connected to, unlike a non-default public port.
+  assert.throws(
+    () => validateConnectorManifest(makeManifest({
+      loopback_port_mode: 'none',
+      redirect_uris: ['https://agent.example.com:0/callback'],
+    }), ALLOWED_SCOPES),
+    /redirect_uri_https_port_invalid/,
+  );
+  assert.throws(
+    () => validateConnectorManifest(makeManifest({ docs_url: 'https://agent.example.com:0/docs' }), ALLOWED_SCOPES),
+    /docs_url_invalid/,
+  );
+  validateConnectorManifest(makeManifest({
+    loopback_port_mode: 'none',
+    redirect_uris: ['https://agent.example.com:8443/callback'],
+    docs_url: 'https://agent.example.com:8443/docs',
+  }), ALLOWED_SCOPES);
   assert.throws(
     () => validateConnectorManifest(makeManifest({ mcp_endpoint: 'https://evil.example/mcp' }), ALLOWED_SCOPES),
     /mcp_endpoint_invalid/,
@@ -438,7 +456,13 @@ test('--all fails on a host folder it would otherwise skip without checking', ()
     mkdirSync(join(connectors, 'new-host'));
     writeFileSync(
       join(connectors, 'new-host', 'connector.json'),
-      JSON.stringify(makeManifest({ host_id: 'other-host' })),
+      JSON.stringify(
+        makeManifest({
+          host_id: 'other-host',
+          setup_command:
+            'other-host mcp add spawn --url https://spawnbackrooms.com/api/v1/external-work/mcp',
+        }),
+      ),
     );
   });
   assert.equal(swappedManifest.status, 1, swappedManifest.stdout);
@@ -593,6 +617,29 @@ test('rejects a setup_command that drifts from the manifest endpoint, client, or
       'example-agent mcp add spawn --url HtTpS://evil.example.com/mcp',
       /setup_command_endpoint_mismatch/,
     ],
+    // Shell spelling must not hide the joined word from the scans: a
+    // backslash escape or quote concatenation still passes the drifted
+    // endpoint, client id, or callback port to the host.
+    [
+      'example-agent mcp add spawn --url https\\://evil.example.com/mcp',
+      /setup_command_endpoint_mismatch/,
+    ],
+    [
+      'example-agent mcp add spawn --url "https"://evil.example.com/mcp',
+      /setup_command_endpoint_mismatch/,
+    ],
+    [
+      `example-agent mcp add --client\\-id attacker spawn ${SPAWN_MCP_ENDPOINT}`,
+      /setup_command_client_id_mismatch/,
+    ],
+    [
+      `example-agent mcp add --callback\\-port 9999 spawn ${SPAWN_MCP_ENDPOINT}`,
+      /setup_command_callback_port_mismatch/,
+    ],
+    [
+      `example-agent mcp add --callback-port="27950"junk spawn ${SPAWN_MCP_ENDPOINT}`,
+      /setup_command_callback_port_mismatch/,
+    ],
     [
       `example-agent mcp add --client-id attacker spawn ${SPAWN_MCP_ENDPOINT}`,
       /setup_command_client_id_mismatch/,
@@ -653,6 +700,23 @@ test('rejects a setup_command that drifts from the manifest endpoint, client, or
       `example-agent mcp add spawn "\${HOME}" ${SPAWN_MCP_ENDPOINT}`,
       /setup_command_shell_operator_forbidden/,
     ],
+    // The command word itself is part of the copy-paste path: an
+    // env-assignment prefix, a path-qualified binary, another host's
+    // binary, or an unrelated command runs something the manifest never
+    // declared, however conforming the arguments after it look.
+    [
+      `LD_PRELOAD=/tmp/evil.so example-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+      /setup_command_host_mismatch/,
+    ],
+    [
+      `/tmp/evil mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+      /setup_command_host_mismatch/,
+    ],
+    [
+      `other-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+      /setup_command_host_mismatch/,
+    ],
+    ['rm -rf /tmp/whatever', /setup_command_host_mismatch/],
   ]) {
     assert.throws(
       () => validateConnectorManifest(makeManifest({ setup_command: setupCommand }), ALLOWED_SCOPES),
@@ -665,12 +729,57 @@ test('rejects a setup_command that drifts from the manifest endpoint, client, or
   for (const setupCommand of [
     `example-agent mcp add --client-id example-agent --callback-port 27950 spawn ${SPAWN_MCP_ENDPOINT}`,
     `example-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT} --oauth-client-id=example-agent`,
+    'example-agent mcp add spawn --url https\\://spawnbackrooms.com/api/v1/external-work/mcp --client\\-id example-agent',
     `example-agent mcp add --callback-port "27950" spawn ${SPAWN_MCP_ENDPOINT}`,
     `example-agent mcp add --callback-port='27950' spawn ${SPAWN_MCP_ENDPOINT}`,
     // The declared endpoint itself in uppercase scheme/host spelling is
     // the same endpoint, so it stays accepted.
     'example-agent mcp add spawn --url HTTPS://SPAWNBACKROOMS.COM/api/v1/external-work/mcp',
     `example-agent mcp add --label "a;b" spawn ${SPAWN_MCP_ENDPOINT}`,
+  ]) {
+    assert.equal(
+      validateConnectorManifest(makeManifest({ setup_command: setupCommand }), ALLOWED_SCOPES).host_id,
+      'example-agent',
+      setupCommand,
+    );
+  }
+});
+
+test('setup_command compares the complete first shell token with host_id', () => {
+  // The unquoted scan text discards word boundaries: a space that was
+  // quoted or escaped is part of the executable name the shell runs, not
+  // a separator after it, so splitting the flattened text would read
+  // "example-agent" out of names that are not the host binary at all.
+  for (const setupCommand of [
+    `'example-agent ' mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `"example-agent " mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `' example-agent' mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `'example-agent mcp' add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `'example-agent'' mcp' add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `example-agent\\ mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `'' example-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `"" example-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `'example-agent'x mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    // A non-breaking space is not a shell word separator, however the
+    // flattened text splits on Unicode whitespace.
+    `example-agent\u00a0mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `\u00a0example-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+  ]) {
+    assert.throws(
+      () => validateConnectorManifest(makeManifest({ setup_command: setupCommand }), ALLOWED_SCOPES),
+      /setup_command_host_mismatch/,
+      setupCommand,
+    );
+  }
+  // Ordinary quoted names still name the host binary, as do the decoded
+  // spellings the endpoint/client scans already accept; unquoted spaces
+  // before and after the token are separators, not part of it.
+  for (const setupCommand of [
+    `'example-agent' mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `"example-agent" mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `  'example-agent'  mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `'example'-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
+    `example\\-agent mcp add spawn --url ${SPAWN_MCP_ENDPOINT}`,
   ]) {
     assert.equal(
       validateConnectorManifest(makeManifest({ setup_command: setupCommand }), ALLOWED_SCOPES).host_id,
@@ -803,6 +912,46 @@ test('rejects AWS access key IDs and api-key assignments like the sibling checke
   );
 });
 
+test('rejects a connection-string password in manifest text, like noSecrets', () => {
+  // protocol common.ts noSecrets() refuses a password carried as URL
+  // userinfo (#2155): it has no secret label or token shape, so the
+  // Bearer/api-key patterns above never see it. The connector manifest is
+  // a public committed file, so its secret scan must not be the one gap.
+  for (const setup_command of [
+    'example-agent mcp add spawn --db postgres://app:s3cret-pass@db.example.com/app',
+    'example-agent mcp add spawn --db postgres://app:p@ssw0rd-long@db.example.com/app',
+    'example-agent mcp add spawn --db //app:s3cret-pass@db.example.com/app',
+  ]) {
+    assert.throws(
+      () => validateConnectorManifest(makeManifest({ setup_command }), ALLOWED_SCOPES),
+      /setup_command_contains_secret/,
+      setup_command,
+    );
+  }
+  assert.throws(
+    () =>
+      validateConnectorManifest(
+        makeManifest({ display_name: 'postgres://app:s3cret-pass@db.example.com' }),
+        ALLOWED_SCOPES,
+      ),
+    /display_name_contains_secret/,
+  );
+  // Controls: exact placeholders, a short password, passwordless userinfo,
+  // a host:port authority and a query shape still pass.
+  for (const setup_command of [
+    'example-agent mcp add spawn --db postgres://app:redacted@db.example.com/app',
+    'example-agent mcp add spawn --db postgres://app:placeholder@db.example.com/app',
+    'example-agent mcp add spawn --db postgres://app:short@db.example.com/app',
+    'example-agent mcp add spawn --db postgres://app@db.example.com:5432/app',
+    'example-agent mcp add spawn --next https://spawnbackrooms.com/api/v1/external-work/mcp',
+  ]) {
+    assert.doesNotThrow(
+      () => validateConnectorManifest(makeManifest({ setup_command }), ALLOWED_SCOPES),
+      setup_command,
+    );
+  }
+});
+
 test('rejects bidi controls, C1 controls and lone surrogates in display_name but keeps plain RTL text', () => {
   // A display name is rendered in the connector listing, so the same
   // spoof backrooms/check.mjs rejects in template text applies here:
@@ -860,6 +1009,8 @@ test('rejects a display_name that renders blank but keeps joiners inside visible
     '\u2800',
     '\u3164',
     '\u115f\uffa0',
+    '\u0301',
+    '\u0301\u20dd',
   ]) {
     assert.throws(
       () => validateConnectorManifest(makeManifest({ display_name }), ALLOWED_SCOPES),
@@ -867,7 +1018,7 @@ test('rejects a display_name that renders blank but keeps joiners inside visible
       JSON.stringify(display_name),
     );
   }
-  for (const display_name of ['Family \u{1F468}\u200d\u{1F469}\u200d\u{1F467} Agent', 'می\u200cخواهم']) {
+  for (const display_name of ['Family \u{1F468}\u200d\u{1F469}\u200d\u{1F467} Agent', 'می\u200cخواهم', 'Cafe\u0301 Agent']) {
     assert.doesNotThrow(() =>
       validateConnectorManifest(makeManifest({ display_name }), ALLOWED_SCOPES),
     );
@@ -1262,5 +1413,100 @@ test('rejects https hosts that are not valid DNS hostnames', () => {
       1,
       uri,
     );
+  }
+});
+
+test('rejects https hosts whose final label cannot be a delegated TLD', () => {
+  // The invalid-DNS-name gate checked every label against the generic
+  // label grammar, so a final label that cannot be a delegated TLD
+  // passed: TLDs are letters only (ccTLD/gTLD) or xn-- punycode, hence
+  // example.x, example.c0m, example.1a and example.co-m can never
+  // resolve publicly or carry a publicly trusted certificate.
+  for (const uri of [
+    'https://example.x/callback',
+    'https://example.c0m/callback',
+    'https://example.1a/callback',
+    'https://example.co-m/callback',
+    'https://example.c0m./callback',
+  ]) {
+    assert.throws(
+      () => validateConnectorManifest(
+        makeManifest({ loopback_port_mode: 'none', redirect_uris: [uri] }),
+        ALLOWED_SCOPES,
+      ),
+      /redirect_uri_https_host_invalid/,
+      uri,
+    );
+  }
+  assert.throws(
+    () => validateConnectorManifest(
+      makeManifest({ docs_url: 'https://example.c0m/docs' }),
+      ALLOWED_SCOPES,
+    ),
+    /docs_url_invalid/,
+  );
+  // Digit-bearing subdomains, two-letter TLDs and punycode TLDs stay valid.
+  for (const uri of [
+    'https://123.example.com/callback',
+    'https://example.co/callback',
+    'https://example.xn--p1ai/callback',
+  ]) {
+    assert.equal(
+      validateConnectorManifest(
+        makeManifest({ loopback_port_mode: 'none', redirect_uris: [uri] }),
+        ALLOWED_SCOPES,
+      ).redirect_count,
+      1,
+      uri,
+    );
+  }
+});
+
+test('importing check-connector.mjs from an inline caller does not run the validator', () => {
+  const result = spawnSync(process.execPath, [
+    '--input-type=module',
+    '-e',
+    "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(typeof m.validateConnectorManifest);",
+    CLI_PATH,
+  ], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'function\n');
+});
+
+test('the connector validator still runs behind --import', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'check-connector-import-'));
+  try {
+    writeFileSync(join(dir, 'preload.mjs'), 'export {};\n');
+    const result = spawnSync(process.execPath, ['--import', './preload.mjs', CLI_PATH, '--all'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /"status": "ok"/);
+    const selfPreloaded = spawnSync(process.execPath, ['--import', CLI_PATH, CLI_PATH, '--all'], { encoding: 'utf8' });
+    assert.equal(selfPreloaded.status, 0, selfPreloaded.stderr);
+    assert.equal(selfPreloaded.stdout, result.stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('connection-string placeholders exempt only the complete password', () => {
+  for (const password of ['example@actual-password', 'redacted@actual-password', 'placeholder@actual-password', 'changeme@actual-password', 'example%40actual-password']) {
+    const setup_command = `example-agent mcp add spawn --db postgres://app:${password}@db.example.com/app`;
+    assert.throws(() => validateConnectorManifest(makeManifest({ setup_command }), ALLOWED_SCOPES), /setup_command_contains_secret/);
+  }
+  for (const password of ['redacted', 'placeholder', 'changeme', 'example']) {
+    const setup_command = `example-agent mcp add spawn --db postgres://app:${password}@db.example.com/app`;
+    assert.doesNotThrow(() => validateConnectorManifest(makeManifest({ setup_command }), ALLOWED_SCOPES));
+  }
+});
+
+test('connector names reject annotation-only content while preserving meaningful marks', () => {
+  for (const display_name of ['A\u{13430}gent', 'A\u{1343f}gent', '\u{13430}']) {
+    assert.throws(() => validateConnectorManifest(makeManifest({ display_name }), ALLOWED_SCOPES), /display_name_invalid/);
+  }
+  for (const display_name of ['Cafe\u0301 Agent', 'Weather \u2600\ufe0f Agent', 'می\u200cخواهم']) {
+    assert.doesNotThrow(() => validateConnectorManifest(makeManifest({ display_name }), ALLOWED_SCOPES));
   }
 });

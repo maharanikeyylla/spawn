@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { hasVisibleLabel } from "../../api/visibleText";
 import type { ModelRoute } from "../../api/types";
 import { hasVisibleContent, providerDisplaySchema } from "./providerDisplaySchema";
 
@@ -8,13 +9,11 @@ import { hasVisibleContent, providerDisplaySchema } from "./providerDisplaySchem
 // and distinct blank values are indistinguishable in the snapshot.
 // (Output modalities stay plain: retained snapshots may carry empty
 // entries that the price summary already drops.)
-const CATALOGUE_BLANK_RENDERING =
-  /[\p{Default_Ignorable_Code_Point}\u2800\u115F\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
 const visibleCatalogueString = z
   .string()
   .refine(
     (value) =>
-      value.replace(CATALOGUE_BLANK_RENDERING, "").trim().length > 0,
+      hasVisibleLabel(value),
     "Must contain visible text",
   );
 const modelSchema = z
@@ -67,17 +66,26 @@ export const catalogueSchema = z
       });
   });
 export type ModelCatalogue = z.infer<typeof catalogueSchema>;
-const nonBlankString = z.string().trim().min(1);
-// Route identifiers need visible content while retaining script shaping.
+// Route and recommendation identifiers need visible content while
+// retaining script shaping: a recommended/alternative model id (or a
+// recommendations key) of only blank rendering names no model, and
+// trim() alone lets it through.
 // \p{White_Space} covers U+0085 (NEXT LINE), which trim() does not remove.
 const BLANK_RENDERING =
   /[\p{Default_Ignorable_Code_Point}\u2800\u115F\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
 const nonBlankVisible = z
   .string()
   .trim()
-  .refine((value) => value.replace(BLANK_RENDERING, "").trim().length > 0, {
+  .refine((value) => hasVisibleLabel(value), {
     message: "Must not be empty or whitespace-only",
   });
+// Record keys are validated without transforming them: trimming a key
+// would silently collapse two distinct keys (e.g. "default" and
+// " default ") into one entry, dropping a recommendation.
+const nonBlankVisibleKey = z.string().refine(
+  (value) => hasVisibleLabel(value),
+  { message: "Must not be empty or whitespace-only" },
+);
 // Retained reasons keep the reader's previous shape; blank-rendering text
 // gets a display fallback without rejecting healthy rows in the snapshot.
 const nonBlankReason = z
@@ -85,13 +93,13 @@ const nonBlankReason = z
   .refine((value) => value.trim().length > 0, {
     message: "Must not be empty or whitespace-only",
   })
-  .transform(value => value.replace(BLANK_RENDERING, "").trim().length > 0
+  .transform(value => hasVisibleLabel(value)
     ? value
     : "Reason unavailable");
 export const modelRecommendationSchema = z
   .object({
-    recommended_model_id: nonBlankString.nullable(),
-    alternative_model_ids: z.array(nonBlankString).max(4),
+    recommended_model_id: nonBlankVisible.nullable(),
+    alternative_model_ids: z.array(nonBlankVisible).max(4),
   })
   .superRefine((value, context) => {
     if (
@@ -142,7 +150,7 @@ export const modelOptionsSchema = z
           ),
       }),
     ),
-    recommendations: z.record(z.string(), modelRecommendationSchema).optional(),
+    recommendations: z.record(nonBlankVisibleKey, modelRecommendationSchema).optional(),
   })
   .superRefine((value, context) => {
     const modelIds = new Set(value.models.map((model) => model.model_selection_id));
@@ -304,14 +312,19 @@ export function executionRoute(
   );
   // Modality spellings vary by source ("Text", "IMAGE"); compare
   // case-insensitively, mirroring outputPriceSummary's normalization.
-  const inputModalities = model.architecture.input_modalities.map((value) =>
-    value.trim().toLowerCase(),
-  );
+  // Strip blank-rendering characters (e.g. a zero-width space attached to "text")
+  // before trimming/lowercasing, so such names still match the route modality.
+  const normalizeModality = (value: string) =>
+    value.replace(BLANK_RENDERING, "").trim().toLowerCase();
+  const inputModalities = model.architecture.input_modalities.map(normalizeModality);
   const outputModalities = [
     ...new Set(
-      model.architecture.output_modalities.map((value) =>
-        value.trim().toLowerCase(),
-      ),
+      model.architecture.output_modalities
+        .map(normalizeModality)
+        // Retained snapshots may carry empty output entries, and a
+        // blank-rendering entry names no modality; outputPriceSummary
+        // drops both, so they must not count as a second modality here.
+        .filter((value) => hasVisibleContent(value)),
     ),
   ];
   if (
@@ -387,7 +400,7 @@ function projectedOfficialName(raw: string): string {
 /** Media output units must never be inferred from a zero token base rate. */
 export function outputPriceSummary(model: CatalogueModel) {
   const normalized = model.architecture.output_modalities
-    .map((value) => value.trim().toLowerCase())
+    .map((value) => value.replace(BLANK_RENDERING, "").trim().toLowerCase())
     // A modality of only zero-width/blank-rendering characters survives the
     // length filter and would be labelled " output"; it names no media
     // output, so drop it like the empty entries.

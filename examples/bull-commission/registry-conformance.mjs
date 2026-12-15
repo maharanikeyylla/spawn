@@ -2,9 +2,9 @@
 // Reviewed against Bull /api/v1, /api/v1/recipes, /api/v1/templates and /llms.txt
 // on 2026-12-04, including filtered catalogs, token registry and x402.
 // Raw-response digests still require this command on a network-enabled host.
+import { parseManifestJson } from '../../connectors/check-catalog.mjs';
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { isCliEntry } from './cli-entry.mjs';
 
 const origin = 'https://www.bull.family';
 export const templates = Object.freeze([
@@ -169,11 +169,16 @@ export function checkRegistry({ registry, catalogs, recipeIndex, project, trade,
     check(['symbol', 'address', 'mint', 'id'].some(field =>
       typeof token[field] === 'string' && token[field].trim().length > 0),
       'registered token identity');
+    // An EVM address is the same identity in checksum and lowercase form
+    // (canonicalAddress above folds contract addresses the same way), so
+    // fold address-shaped strings before comparing entries; otherwise one
+    // token listed in both forms counts as two. Case stays significant
+    // for everything else, such as a base58 Solana mint.
     const canonical = value => Array.isArray(value)
       ? '[' + value.map(canonical).join(',') + ']'
       : value !== null && typeof value === 'object'
         ? '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical(value[k])).join(',') + '}'
-        : JSON.stringify(value);
+        : JSON.stringify(evmAddress(value) ? value.toLowerCase() : value);
     const entry = canonical(token);
     check(!tokenEntries.has(entry), 'registered token duplicate');
     tokenEntries.add(entry);
@@ -236,7 +241,11 @@ async function readJson(path, read) {
     }
   } finally { await reader.cancel(); }
   const bytes = Buffer.concat(chunks);
-  return { value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)),
+  // Reject duplicate object keys at any depth, like the sibling Bull
+  // readers: JSON.parse keeps only the last duplicate, so a registry body
+  // naming a field twice would be audited as the second value while a
+  // reader that keeps the first sees a different registry.
+  return { value: parseManifestJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes)),
     sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
@@ -254,12 +263,7 @@ export async function auditLiveRegistry(read = fetch) {
     response_sha256: Object.fromEntries(entries.map(([path, r]) => [path, r.sha256])) };
 }
 
-function isCli() {
-  if (!process.argv[1]) return false;
-  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
-  catch { return false; }
-}
-if (isCli()) {
+if (isCliEntry(import.meta)) {
   try { console.log(JSON.stringify(await auditLiveRegistry(), null, 2)); }
   catch (err) { console.error(err.message); process.exitCode = 1; }
 }

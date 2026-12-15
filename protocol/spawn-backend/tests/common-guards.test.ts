@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
 import { canonical, hash, noSecrets, publicErrorFields, remoteDomainError } from "../src/common";
 
 describe("common.ts guards", () => {
@@ -84,6 +85,25 @@ describe("common.ts guards", () => {
     expect(noSecrets("'password': 'say\"hi123456'")).toBe(false);
   });
 
+  it("noSecrets rejects generic values under the AWS secret-access-key and session-token labels", () => {
+    // aws_secret_access_key / secret_access_key / session_token are the
+    // canonical AWS config labels. The bare-secret alternative cannot
+    // reach them: after "secret" it allows only an optional "key", so
+    // "_access_key" (and the underscore before "secret", which defeats
+    // the word boundary) left a pasted AWS credential unrefused, and
+    // session_token was not a listed label at all.
+    expect(noSecrets("aws_secret_access_key = a1b2c3d4e5f6a7b8")).toBe(false);
+    expect(noSecrets("secret_access_key=a1b2c3d4e5f6a7b8")).toBe(false);
+    expect(noSecrets('"aws_secret_access_key": "a1b2c3d4e5f6a7b8"')).toBe(false);
+    expect(noSecrets("aws_session_token = a1b2c3d4e5f6a7b8")).toBe(false);
+    expect(noSecrets("session_token: a1b2c3d4e5f6a7b8")).toBe(false);
+    // Short values, markers and prose mentioning the labels still pass.
+    expect(noSecrets("aws_secret_access_key = short")).toBe(true);
+    expect(noSecrets("aws_secret_access_key = redacted")).toBe(true);
+    expect(noSecrets("the secret access key is required in the config")).toBe(true);
+    expect(noSecrets("session_token is required in the config")).toBe(true);
+  });
+
   it("noSecrets refuses a quoted multi-word passphrase under a secret label", () => {
     // A quoted value is one pasted config value, so the whole quoted
     // string — spaces included — is measured against the 8-character
@@ -120,6 +140,41 @@ describe("common.ts guards", () => {
     // Below the threshold in total, a value with an escaped quote still passes.
     expect(noSecrets("\"password\": \"ab\\\"cd\"")).toBe(true);
     expect(noSecrets("'password': 'ab\\'cd'")).toBe(true);
+  });
+
+  it("noSecrets refuses a password carried in URL userinfo, which has no secret label", () => {
+    expect(noSecrets("connect with postgres://app:s3cret-pass@db.example.com/app")).toBe(false);
+    expect(noSecrets("https://deploy:hunter2hunter2@example.com/hook")).toBe(false);
+    expect(noSecrets("redis://default:p%40ssw0rd-value@cache.example.com:6379/0")).toBe(false);
+    expect(noSecrets("amqp://guest:guest-password@mq.example.com/vhost")).toBe(false);
+    expect(noSecrets("redis://:only-password@cache.example.com:6379/0")).toBe(false);
+    expect(noSecrets("postgres://app:placeholder1@db.example.com/app")).toBe(false);
+    expect(noSecrets("https://user@example.com/account")).toBe(true);
+    expect(noSecrets("ssh://git@github.com/Spawn-Backrooms/spawn.git")).toBe(true);
+    expect(noSecrets("https://example.com:8080/path")).toBe(true);
+    expect(noSecrets("postgres://app:short@db.example.com/app")).toBe(true);
+    expect(noSecrets("postgres://app:redacted@db.example.com/app")).toBe(true);
+    expect(noSecrets("postgres://app:placeholder@db.example.com/app")).toBe(true);
+    expect(noSecrets("postgres://app:changeme@db.example.com/app")).toBe(true);
+    expect(noSecrets("see https://example.com/docs?next=/a:b@c for details")).toBe(true);
+    expect(noSecrets("postgres://app:p@ssw0rd-long@db.example.com/app")).toBe(false);
+    expect(noSecrets("//app:s3cret-pass@db.example.com/app")).toBe(false);
+    const user = encodeURIComponent("user@corp");
+    const pass = encodeURIComponent("p@ss/w#rd?long");
+    expect(noSecrets(`postgres://${user}:${pass}@db.example.com/app`)).toBe(false);
+  });
+
+  it("noSecrets refuses a bare JWT, the same credential it refuses after Bearer", () => {
+    const jwt = `eyJ${"a1".repeat(10)}.${"b2".repeat(10)}.${"c3".repeat(10)}`;
+    expect(noSecrets(`session ${jwt} here`)).toBe(false);
+    expect(noSecrets(`"${jwt}"`)).toBe(false);
+    expect(noSecrets(`${jwt}.`)).toBe(false);
+    // A five-segment JWE matches on its first three segments.
+    expect(noSecrets(`${jwt}.${"d4".repeat(10)}.${"e5".repeat(10)}`)).toBe(false);
+    // Short or two-segment dotted strings are not a credential shape.
+    expect(noSecrets("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0")).toBe(true);
+    expect(noSecrets("eyJshort.short.short")).toBe(true);
+    expect(noSecrets("ordinary dotted.text.here and eyJ alone")).toBe(true);
   });
 
   it("remoteDomainError enforces non-retryable BETA_TOKEN_REQUIRED without details and trims padded codes", () => {
@@ -165,10 +220,48 @@ describe("common.ts guards", () => {
     expect(canonical(new Boolean(true))).toBe("true");
     expect(canonical(new Boolean(false))).toBe("false");
     expect(canonical(new String("hi"))).toBe('"hi"');
+    expect(() => canonical(Object(1n))).toThrow(TypeError);
     expect(hash({ n: new Number(42) })).toBe(hash({ n: 42 }));
 
     const cyclicToJson: Record<string, unknown> = {};
     cyclicToJson.toJSON = () => ({ self: cyclicToJson });
     expect(() => canonical(cyclicToJson)).toThrow(TypeError);
   });
+
+  it("noSecrets refuses aws_secret_access_key and passwd labels", () => {
+    expect(noSecrets("aws_secret_access_key=a1b2c3d4e5f6a7b8")).toBe(false);
+    expect(noSecrets('"aws_secret_access_key": "a1b2c3d4e5f6a7b8"')).toBe(false);
+    expect(noSecrets("secret_access_key: a1b2c3d4e5f6a7b8")).toBe(false);
+    expect(noSecrets("passwd=a1b2c3d4e5f6a7b8")).toBe(false);
+    expect(noSecrets('"passwd": "correct horse battery staple"')).toBe(false);
+    expect(noSecrets('"aws_secret_access_key": "redacted"')).toBe(true);
+    expect(noSecrets("passwd: short")).toBe(true);
+    expect(noSecrets("passwd is required in the config")).toBe(true);
+  });
+
+  it("noSecrets refuses an unlabeled Slack token, which has no secret label", () => {
+    expect(noSecrets(`use xoxb-${"1".repeat(12)}-${"a1".repeat(12)} here`)).toBe(false);
+    expect(noSecrets(`use xoxp-${"2".repeat(12)}-${"b2".repeat(12)} here`)).toBe(false);
+    expect(noSecrets(`use xapp-1-${"A1".repeat(6)}-${"3".repeat(12)}-${"c3".repeat(16)} here`)).toBe(false);
+    expect(noSecrets(`use xoxe.xoxb-1-${"d4".repeat(16)} here`)).toBe(false);
+    expect(noSecrets(`use xoxe-1-${"e5".repeat(16)} here`)).toBe(false);
+    // Short suffixes and prose mentioning a prefix are not a credential shape.
+    expect(noSecrets("xoxb-short and xapp-1 ids")).toBe(true);
+    expect(noSecrets("ordinary text about Slack bot tokens")).toBe(true);
+  });
+});
+
+
+it("canonical rejects native BigInt wrappers across realms without trusting valueOf", () => {
+  const overridden = Object(1n);
+  overridden.valueOf = () => 1;
+  for (const value of [Object(1n), overridden, runInNewContext("Object(1n)")]) {
+    expect(() => JSON.stringify(value)).toThrow(TypeError);
+    expect(() => canonical(value)).toThrow(TypeError);
+    expect(() => canonical({ nested: value })).toThrow(TypeError);
+  }
+  const impostor = Object.create(BigInt.prototype);
+  expect(canonical(impostor)).toBe(JSON.stringify(impostor));
+  const serializable = Object.assign(Object(1n), { toJSON: () => "1" });
+  expect(canonical(serializable)).toBe(JSON.stringify(serializable));
 });

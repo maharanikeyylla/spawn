@@ -282,6 +282,133 @@ class RepeatedJobIdTest(unittest.TestCase):
         self.assertEqual(cancel_resp.content["state"], "failed")
         self.assertEqual(cancel_resp.content["error"], "CANCELLED")
 
+    def _record_stops(self):
+        stopped = []
+
+        def from_id(call_id):
+            return types.SimpleNamespace(cancel=lambda: stopped.append(call_id))
+
+        patcher = mock.patch.object(
+            self.app.modal, "FunctionCall", types.SimpleNamespace(from_id=from_id)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return stopped
+
+    def _cancel(self, job_id="clipjob_abc"):
+        return asyncio.run(
+            self.routes[("POST", "/v1/jobs/{job_id}/cancel")](
+                job_id, _Request(f"/v1/jobs/{job_id}/cancel", b"")
+            )
+        )
+
+    def test_cancelling_an_analysis_or_render_job_stops_the_gpu_call(self):
+        # The import cancel already stops its Modal call; a clip job cancel
+        # only marked the row, so the GPU worker kept running (up to the
+        # 20-minute timeout, holding the single-container queue) and still
+        # uploaded its result after the cancellation was acknowledged.
+        for path, body in (("/v1/jobs", _job_body()), ("/v1/renders", _render_body())):
+            with self.subTest(path=path):
+                stopped = self._record_stops()
+                asyncio.run(self.routes[("POST", path)](_Request(path, body)))
+                self.assertEqual(self.app.jobs.get("call:clipjob_abc"), "fc-1")
+                response = self._cancel()
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content["error"], "CANCELLED")
+                self.assertEqual(stopped, ["fc-1"])
+                # Reset for the next subTest: a fresh claim needs a fresh row.
+                self.app.jobs.clear()
+                self.app.cancelled.clear()
+                self.app.process.spawned.clear()
+                self.app.process_render.spawned.clear()
+
+    def test_cancel_during_spawn_is_stopped_once_the_call_is_published(self):
+        # Cancel wins after the claim but before spawn returns, so the
+        # cancel route cannot see a call id yet; the create route must stop
+        # the call it just spawned instead of leaving it running.
+        stopped = self._record_stops()
+
+        def spawn_then_cancel(payload):
+            self.app.cancelled[payload["job_id"]] = True
+            self.app.jobs[payload["job_id"]] = {"state": "failed", "error": "CANCELLED"}
+            return types.SimpleNamespace(object_id="fc-race")
+
+        with mock.patch.object(self.app.process, "spawn", side_effect=spawn_then_cancel):
+            response = asyncio.run(
+                self.routes[("POST", "/v1/jobs")](_Request("/v1/jobs", _job_body()))
+            )
+        self.assertEqual(response.content["error"], "CANCELLED")
+        self.assertEqual(stopped, ["fc-race"])
+
+    def test_repeat_import_cancel_retries_the_call_stop(self):
+        # The stop is best-effort and swallows failures, so a repeat
+        # cancel must retry it, as the job cancel does. Gating the stop
+        # on winning the terminal record meant the second cancel -- the
+        # only retry a caller has -- never stopped a still-running
+        # import, which then ran to its timeout uploading an unwanted
+        # result.
+        stopped = self._record_stops()
+        asyncio.run(self.routes[("POST", "/v1/imports")](_Request("/v1/imports", _import_body())))
+        cancel = self.routes[("POST", "/v1/imports/{job_id}/cancel")]
+        for _ in range(2):
+            response = asyncio.run(
+                cancel("srcimport_abc", _Request("/v1/imports/srcimport_abc/cancel", b""))
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content["error"], "CANCELLED")
+        self.assertEqual(stopped, ["fc-1", "fc-1"])
+
+    def test_cancelling_a_finished_job_does_not_stop_its_call(self):
+        stopped = self._record_stops()
+        asyncio.run(self.routes[("POST", "/v1/jobs")](_Request("/v1/jobs", _job_body())))
+        self.app.jobs["clipjob_abc"] = {
+            "state": "succeeded", "suggestion_sha256": "cd" * 32, "error": None,
+        }
+        response = self._cancel()
+        self.assertEqual(response.content["state"], "succeeded")
+        self.assertEqual(stopped, [])
+
+    def test_repeat_import_cancel_recovers_after_a_provider_stop_failure(self):
+        asyncio.run(self.routes[("POST", "/v1/imports")](_Request("/v1/imports", _import_body())))
+        stop = mock.Mock(side_effect=[RuntimeError("temporary stop failure"), None])
+        call = types.SimpleNamespace(cancel=stop)
+        with mock.patch.object(self.app.modal.FunctionCall, "from_id", return_value=call) as lookup:
+            for _ in range(2):
+                response = asyncio.run(self.routes[("POST", "/v1/imports/{job_id}/cancel")](
+                    "srcimport_abc", _Request("/v1/imports/srcimport_abc/cancel", b"")))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content["error"], "CANCELLED")
+        self.assertEqual(stop.call_count, 2)
+        self.assertEqual(lookup.call_args_list, [mock.call("fc-1"), mock.call("fc-1")])
+        self.assertEqual(self.app.imports["terminal:srcimport_abc"], {"state": "failed", "error": "CANCELLED"})
+
+    def test_repeat_import_cancel_preserves_finished_imports(self):
+        for state, error in [("succeeded", None), ("failed", "IMPORT_FAILED")]:
+            for retained_progress_row in [False, True]:
+                with self.subTest(state=state, retained_progress_row=retained_progress_row):
+                    self.app.imports.clear()
+                    terminal = {"state": state, "error": error}
+                    self.app.imports["srcimport_abc"] = terminal if retained_progress_row else {"state": "running", "error": None}
+                    if not retained_progress_row:
+                        self.app.imports["terminal:srcimport_abc"] = terminal
+                    self.app.imports["call:srcimport_abc"] = "fc-finished"
+                    with mock.patch.object(self.app.modal.FunctionCall, "from_id") as lookup:
+                        for _ in range(2):
+                            response = asyncio.run(self.routes[("POST", "/v1/imports/{job_id}/cancel")](
+                                "srcimport_abc", _Request("/v1/imports/srcimport_abc/cancel", b"")))
+                            self.assertEqual(response.status_code, 200)
+                            self.assertEqual(response.content["state"], state)
+                            self.assertEqual(response.content["error"], error)
+                        lookup.assert_not_called()
+
+    def test_cancelling_an_absent_import_does_not_stop_an_orphaned_call(self):
+        self.app.imports["call:srcimport_absent"] = "fc-orphaned"
+        with mock.patch.object(self.app.modal.FunctionCall, "from_id") as lookup:
+            response = asyncio.run(self.routes[("POST", "/v1/imports/{job_id}/cancel")](
+                "srcimport_absent", _Request("/v1/imports/srcimport_absent/cancel", b"")))
+            self.assertEqual(response.status_code, 404)
+            lookup.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

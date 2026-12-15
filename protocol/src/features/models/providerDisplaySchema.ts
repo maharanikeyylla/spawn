@@ -1,13 +1,7 @@
 import { z } from "zod";
+import { hasVisibleLabel } from "../../api/visibleText";
 
-// Check a validation copy so visible script shaping and wire values survive.
-// \p{White_Space} is stripped in this validation-only check because
-// JavaScript trim() does not remove U+0085 (NEXT LINE): a value of only
-// U+0085 (or U+2800 + U+0085) otherwise reads as visible content.
-const BLANK_RENDERING =
-  /[\p{Default_Ignorable_Code_Point}\u2800\u115F\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
-export const hasVisibleContent = (value: string): boolean =>
-  value.replace(BLANK_RENDERING, "").trim().length > 0;
+export const hasVisibleContent = hasVisibleLabel;
 
 const nonBlank = z
   .string()
@@ -63,7 +57,28 @@ export const providerDisplaySchema = z
         path: ["token_price_status"],
         message: "Inconsistent token price status",
       });
+    // Retained blank-rendering dimensions stay (they render as
+    // "Price dimension unavailable"), but two dimensions that render
+    // as the same label are one dimension listed twice, with two
+    // price rows for it. The key follows priceDetails' label
+    // projection (underscores become spaces, no visible content
+    // falls back to the unavailable label), stripping only
+    // blank-rendering code points and edge padding: internal
+    // visible whitespace still distinguishes dimensions.
+    const renderedDimensions = display.additional_price_dimensions.map(
+      (dimension) => {
+        const label = dimension.replaceAll("_", " ");
+        if (!hasVisibleContent(label)) return "\u0000unavailable";
+        return label
+          .replace(
+            /[\p{Default_Ignorable_Code_Point}\u2800\u115F\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu,
+            "",
+          )
+          .replace(/^[\p{White_Space}\p{Cc}]+|[\p{White_Space}\p{Cc}]+$/gu, "");
+      },
+    );
     if (
+      new Set(renderedDimensions).size !== renderedDimensions.length ||
       new Set(display.additional_price_dimensions).size !==
         display.additional_price_dimensions.length ||
       new Set(display.additional_prices.map((price) => price.dimension))

@@ -5,8 +5,8 @@ import { assert, bytes, hash } from "../common";
 import { identifier } from "../compute-credit-contracts";
 import {
   acceptanceSchema,
-  artifactManifestSchema,
-  quoteSchema,
+  artifactManifestBaseSchema,
+  quoteBaseSchema,
   retainedServiceCardSchema,
   retainedTermsSchema,
   reviewSchema,
@@ -187,7 +187,7 @@ export function validateCommissionQuote(
 ): CommissionQuote {
   assertValidTime(now);
   const checkedTerms = parse(retainedTermsSchema, terms);
-  const quote = parse(quoteSchema, value);
+  const quote = parse(quoteBaseSchema, value);
   assert(
     quote.order_id === checkedTerms.order_id &&
       quote.terms_hash === hash(checkedTerms),
@@ -223,7 +223,7 @@ export function commissionOperationDigest(
   return hash({
     schema_version: "commission_acceptance.v1",
     terms: parse(retainedTermsSchema, terms),
-    quote: parse(quoteSchema, quote),
+    quote: parse(quoteBaseSchema, quote),
   });
 }
 
@@ -267,10 +267,13 @@ export function validateCommissionAcceptance(
   assert(Array.isArray(receipts) && receipts.length === 2, "APPROVAL_REQUIRED", 403);
   const approvals = receipts.map((v) => parse(acceptanceSchema, v));
   const digest = commissionOperationDigest(checkedTerms, checkedQuote);
+  // Two receipts are two-party approval: distinct sides, approval ids and
+  // nonces do not make one approver signing both sides into two parties.
   assert(
     new Set(approvals.map((v) => v.side)).size === 2 &&
       new Set(approvals.map((v) => v.approval_id)).size === 2 &&
-      new Set(approvals.map((v) => v.nonce)).size === 2,
+      new Set(approvals.map((v) => v.nonce)).size === 2 &&
+      new Set(approvals.map((v) => v.approver_id)).size === 2,
     "APPROVAL_REQUIRED",
     403,
   );
@@ -300,7 +303,7 @@ export function validateCandidateManifest(
   terms: CommissionTerms,
 ): CommissionManifest {
   const checkedTerms = parse(retainedTermsSchema, terms);
-  const manifest = parse(artifactManifestSchema, value);
+  const manifest = parse(artifactManifestBaseSchema, value);
   assert(
     manifest.order_id === checkedTerms.order_id &&
       manifest.terms_hash === hash(checkedTerms),

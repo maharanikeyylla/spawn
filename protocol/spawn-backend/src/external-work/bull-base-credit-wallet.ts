@@ -12,6 +12,8 @@ import { bullHireChains } from "./bull-hire";
 const abi = new Interface(["function claim(address)"]);
 const base = bullHireChains.base;
 const txHash = /^0x[0-9a-f]{64}$/;
+const REQUEST_FIELDS = new Set(["additional_fee_bound_wei", "aggregate_gas_bound_wei", "agreement_id", "amount_micro", "claim_gas_bound_wei", "credit_digest", "destination", "funding_transaction_hash", "max_gas_cost_wei", "order_digest", "order_id", "prior_gas_bound_wei", "request_id", "schema", "sender", "settlement_transaction_hash", "token", "unsigned_transaction"]);
+
 function check(ok: unknown, code: string): asserts ok {
   assert(ok, code, 409);
 }
@@ -23,13 +25,16 @@ const GAS_FIELDS = [
 ] as const;
 
 function snapshotCreditGas(gas: unknown): BullBaseGas {
-  check(gas !== null && typeof gas === "object" && !Array.isArray(gas), "BULL_CREDIT_WALLET_GAS_MISMATCH");
-  let ownKeys: (string | symbol)[];
+  check(gas !== null && typeof gas === "object", "BULL_CREDIT_WALLET_GAS_MISMATCH");
+  let isArr = false;
+  let ownKeys: (string | symbol)[] = [];
   try {
-    ownKeys = Reflect.ownKeys(gas);
+    isArr = Array.isArray(gas);
+    if (!isArr) ownKeys = Reflect.ownKeys(gas);
   } catch {
     check(false, "BULL_CREDIT_WALLET_GAS_MISMATCH");
   }
+  check(!isArr, "BULL_CREDIT_WALLET_GAS_MISMATCH");
   const allowed = new Set<string | symbol>(GAS_FIELDS);
   for (const key of ownKeys) {
     check(allowed.has(key), "BULL_CREDIT_WALLET_GAS_MISMATCH");
@@ -96,6 +101,9 @@ type Row = { order_id: string; sender: string; nonce: number; body: string; sign
 function decode(row: Row): BullBaseCreditRequest {
   try {
     const request = JSON.parse(row.body) as BullBaseCreditRequest;
+    if ((Object.keys(request).length !== REQUEST_FIELDS.size ||
+      Object.keys(request).some((key) => !REQUEST_FIELDS.has(key))))
+      throw Error("bad row");
     const { request_id, ...rest } = request;
     const tx = Transaction.from(request.unsigned_transaction);
     if (request.schema !== "spawn.bull-base-credit-wallet-request.v1" ||
@@ -229,13 +237,40 @@ export class BullBaseCreditWalletJournal {
     check(hash(expected) === hash(request), "BULL_CREDIT_WALLET_REQUEST_STALE");
   }
   private allowed(mandate: BullBaseCreditMandate, request: BullBaseCreditRequest) {
-    check(
-      mandate !== null &&
+    let ok = false;
+    try {
+      ok =
+        mandate !== null &&
         typeof mandate === "object" &&
         typeof mandate.allows === "function" &&
-        mandate.allows(Object.freeze({ ...request })) === true,
-      "BULL_WALLET_MANDATE_REQUIRED",
-    );
+        mandate.allows(Object.freeze({ ...request })) === true;
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new DomainError("BULL_WALLET_MANDATE_REQUIRED", 409);
+    }
+    check(ok, "BULL_WALLET_MANDATE_REQUIRED");
+  }
+  private signOnlyMethod(mandate: BullBaseCreditMandate): BullBaseCreditMandate["signOnly"] {
+    let fn: unknown;
+    try {
+      fn = mandate !== null && typeof mandate === "object" ? mandate.signOnly : undefined;
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new DomainError("BULL_WALLET_MANDATE_REQUIRED", 409);
+    }
+    check(typeof fn === "function", "BULL_WALLET_MANDATE_REQUIRED");
+    return fn as BullBaseCreditMandate["signOnly"];
+  }
+  private poolVerifierMethod(pool: BullBaseCreditPoolVerifier): BullBaseCreditPoolVerifier["verifyExclusive"] {
+    let fn: unknown;
+    try {
+      fn = pool !== null && typeof pool === "object" ? pool.verifyExclusive : undefined;
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new DomainError("BULL_CREDIT_POOL_NOT_EXCLUSIVE", 409);
+    }
+    check(typeof fn === "function", "BULL_CREDIT_POOL_NOT_EXCLUSIVE");
+    return fn as BullBaseCreditPoolVerifier["verifyExclusive"];
   }
   prepare(id: string, gas: BullBaseGas, additionalFee: string, mandate: BullBaseCreditMandate) {
     return this.tx(() => {
@@ -259,8 +294,18 @@ export class BullBaseCreditWalletJournal {
     const actual = await observeBaseBullSettlement(order.terms, request.agreement_id,
       order.deferred_credit!.receipt.kind, request.settlement_transaction_hash, rpc);
     check(actual?.type === "credit" && hash(actual) === request.credit_digest, "BULL_CREDIT_WALLET_EVIDENCE_MISMATCH");
-    const exclusive = pool ? await pool.verifyExclusive(Object.freeze({ ...request })) === true
-      : await observeBaseBullExclusiveCreditHistory(order.terms, actual, rpc, this.sql) !== null;
+    let exclusive: boolean;
+    if (pool) {
+      const verifyExclusive = this.poolVerifierMethod(pool);
+      try {
+        exclusive = await verifyExclusive.call(pool, Object.freeze({ ...request })) === true;
+      } catch (error) {
+        if (error instanceof DomainError) throw error;
+        throw new DomainError("BULL_CREDIT_POOL_NOT_EXCLUSIVE", 409);
+      }
+    } else {
+      exclusive = await observeBaseBullExclusiveCreditHistory(order.terms, actual, rpc, this.sql) !== null;
+    }
     check(exclusive, "BULL_CREDIT_POOL_NOT_EXCLUSIVE");
   }
   sign(id: string, mandate: BullBaseCreditMandate, rpc: BullBaseRpc): Promise<string>;
@@ -270,10 +315,7 @@ export class BullBaseCreditWalletJournal {
     const rpc = typeof verifier === "function" ? verifier : suppliedRpc;
     check(typeof rpc === "function", "BULL_BASE_RPC_REQUIRED");
     if (pool !== undefined) {
-      check(
-        pool !== null && typeof pool === "object" && typeof pool.verifyExclusive === "function",
-        "BULL_CREDIT_POOL_NOT_EXCLUSIVE",
-      );
+      this.poolVerifierMethod(pool);
     }
     const original = this.must(id);
     this.allowed(mandate, original.request);
@@ -285,8 +327,8 @@ export class BullBaseCreditWalletJournal {
     check(before.request.request_id === original.request.request_id, "BULL_ORIGINAL_CREDIT_WALLET_REQUEST_REQUIRED");
     this.allowed(mandate, before.request);
     if (before.row.tx_hash) return before.row.tx_hash;
-    check(typeof mandate.signOnly === "function", "BULL_WALLET_MANDATE_REQUIRED");
-    const raw = await mandate.signOnly(Object.freeze({ ...before.request }));
+    const signOnly = this.signOnlyMethod(mandate);
+    const raw = await signOnly.call(mandate, Object.freeze({ ...before.request }));
     await this.preflight(before.order, before.request, pool, rpc);
     return this.tx(() => {
       const { row, order, request } = this.must(id);
@@ -319,7 +361,8 @@ export class BullBaseCreditWalletJournal {
    * ambiguity checks, not signing or a pool snapshot, can mark the order paid.
    * No submission API is provided by this journal.
    */
-  confirm(id: string, rpc: BullBaseRpc) {
+  async confirm(id: string, rpc: BullBaseRpc) {
+    check(typeof rpc === "function", "BULL_BASE_RPC_REQUIRED");
     const { row, request } = this.must(id);
     check(row.tx_hash, "BULL_SIGNED_ORIGINAL_REQUIRED");
     return this.orders.confirmBaseCreditClaim(id, row.tx_hash, request.destination, rpc);

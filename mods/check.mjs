@@ -10,6 +10,9 @@ import { realpathSync } from "node:fs";
 import { lstat, open, readdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createInflate } from "node:zlib";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const KINDS = ["caption-style", "clip-recipe"];
@@ -26,6 +29,12 @@ const SECRET = [
   /\bBearer\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{16,}/,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   /api[-_]?key=[A-Za-z0-9-]{16,}/i,
+  // A bare JWT is the same session credential the Bearer clause above
+  // refuses, minus the label (the shape common.ts noSecrets refuses):
+  // the header segment of a JSON JOSE header always opens "eyJ" ({"), so
+  // three long base64url segments are a credential shape, not prose.
+  // Short or two-segment dotted strings still pass.
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}={0,2}(?![A-Za-z0-9_-])/,
 ];
 
 function exact(errors, at, value, keys) {
@@ -42,6 +51,9 @@ function text(errors, at, value, max, { allowWordBreak = false } = {}) {
   // zod schemas SPAWN validates with: an emoji is one character, not two.
   if (Array.from(value).length > max) errors.push(`${at}: at most ${max} characters`);
   if (/[<>]/.test(value)) errors.push(`${at}: no markup`);
+  // Private-use characters need a separately agreed font mapping, which
+  // the portable catalogue does not carry.
+  if (/\p{Co}/u.test(value)) errors.push(`${at}: no private-use characters`);
   // Name and description are catalogue display text, not prose: a control
   // character (NUL, BEL, a newline) has no place in them and can corrupt
   // or spoof the listing they are rendered into. The bidi embedding,
@@ -62,6 +74,10 @@ function text(errors, at, value, max, { allowWordBreak = false } = {}) {
   // is permitted there if visible text remains.
   const zeroWidth = allowWordBreak ? /[\u2060\ufeff]/u : /[\u200b\u2060\ufeff]/u;
   if (zeroWidth.test(value) || (allowWordBreak && !value.replaceAll("\u200b", "").trim())) errors.push(`${at}: no zero-width characters`);
+  // Script-specific spelling controls retain their meaning after a letter
+  // in that script, but cannot invisibly pad unrelated catalogue text.
+  if (/(?<!\p{Script=Khmer})[\u17b4\u17b5]|(?<!\p{Script=Mongolian})[\u180b-\u180f]/u.test(value))
+    errors.push(`${at}: no invisible format characters outside their script`);
   // The allowed joiners (U+200C/U+200D) and other default-ignorable format
   // characters render as nothing on their own, as do the blank fillers
   // outside that property (U+2800 Braille blank, U+115F/U+3164/U+FFA0 Hangul fillers, U+FFF9-U+FFFB
@@ -70,13 +86,19 @@ function text(errors, at, value, max, { allowWordBreak = false } = {}) {
   // from a validation copy only, so joiners inside visible text (Persian
   // and Arabic shaping, emoji sequences) keep working. Same rule as
   // protocol's knowledge-release label guard.
-  if (!value.replace(/[\p{Default_Ignorable_Code_Point}\u2800\u115f\u3164\uffa0\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu, "").trim())
+  // A combining mark (\p{M}) with no base character renders as nothing
+  // either, so a name of only lone marks displays blank; stripping marks
+  // from the validation copy leaves the base letters of real text (and
+  // scripts whose vowel signs are marks) standing.
+  if (!value.replace(/[\p{Default_Ignorable_Code_Point}\p{M}\u2800\u115f\u3164\uffa0\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu, "").trim())
     errors.push(`${at}: must contain visible text`);
   // A lone surrogate (JSON "\ud800") is not a Unicode scalar value: UTF-8
   // encoding writes it as U+FFFD, so the catalogue would display a different
   // name than the manifest was validated with, and distinct lone surrogates
   // would collide on the same replacement character.
   if (!value.isWellFormed()) errors.push(`${at}: no lone surrogates`);
+  // Test scalar values: a low-surrogate range also catches ordinary emoji.
+  if (/\p{Noncharacter_Code_Point}/u.test(value)) errors.push(`${at}: no Unicode noncharacters`);
   if (SECRET.some((p) => p.test(value))) errors.push(`${at}: looks like it contains a secret`);
 }
 
@@ -155,6 +177,8 @@ export function checkManifest(m, at = "mod.json") {
   if (!int(m.version, 1, 10000)) errors.push(`${at}.version: a whole number from 1 to 10000`);
   if (!KINDS.includes(m.kind)) errors.push(`${at}.kind: one of ${KINDS.join(", ")}`);
   text(errors, `${at}.name`, m.name, 60);
+  if (typeof m.name === "string" && /\u115f(?!\p{Script=Hangul})|(?<!\p{Script=Hangul})\u1160|[\u2800\u3164\uffa0]/u.test(m.name))
+    errors.push(`${at}.name: no blank fillers`);
   // U+2061-U+2064 carry meaning in mathematical prose but render invisibly
   // in a catalogue name, so "Neon\u2061Karaoke" would display as a different
   // name than the one validated. backrooms/check.mjs refuses them in room
@@ -163,14 +187,31 @@ export function checkManifest(m, at = "mod.json") {
     errors.push(`${at}.name: no invisible mathematical operators`);
   // The same display-spoof applies to the other purely invisible format
   // characters with no shaping or bidi role in a name: U+00AD soft hyphen,
-  // U+034F combining grapheme joiner, U+180E Mongolian vowel separator, U+13430-U+1343F
+  // U+034F combining grapheme joiner, U+13430-U+1343F
   // render as nothing inside visible text, so "Neon\u00adKaraoke" displays
   // as a different catalogue name than the one validated, and distinct
   // manifests collide on the same rendered name. (U+200C/U+200D stay
   // allowed above: real scripts and emoji sequences need them.)
-  if (typeof m.name === "string" && /[\u00ad\u034f\u180e\u206a-\u206f\ufff9-\ufffb\u{13430}-\u{1343F}\u{e0001}\u{e0020}-\u{e007f}]/u.test(m.name))
+  if (typeof m.name === "string" && /[\u00ad\u034f\u206a-\u206f\ufff9-\ufffb\u{13430}-\u{1343F}\u{e0001}\u{e0020}-\u{e007f}]/u.test(m.name))
     errors.push(`${at}.name: no invisible format characters`);
+  // The rest of the Specials block (U+FFF0-U+FFFF) has no glyph of its
+  // own either: unassigned code points, the object replacement and
+  // replacement characters, and the U+FFFE/U+FFFF noncharacters all
+  // render as the same box or nothing, so distinct names collapse to
+  // one display. U+FFF9-U+FFFB are refused just above.
+  if (typeof m.name === "string" && /[\ufff0-\ufff8\ufffc-\uffff]/u.test(m.name))
+    errors.push(`${at}.name: no Specials characters`);
   text(errors, `${at}.description`, m.description, 200, { allowWordBreak: true });
+  if (typeof m.description === "string") {
+    // Emoji tag sequences are meaningful flags, not invisible padding.
+    // Soft hyphens and combining grapheme joiners also have prose roles;
+    // keep them, along with the mathematical operators allowed above.
+    const prose = m.description.replace(/\p{RGI_Emoji_Tag_Sequence}/gv, "");
+    if (/[\u206a-\u206f\ufff9-\ufffb\u{e0001}\u{e0020}-\u{e007f}]/u.test(prose))
+      errors.push(`${at}.description: no invisible format characters`);
+    if (/(?<!\p{Script=Mongolian})\u180e|(?<!\p{Script=Egyptian_Hieroglyphs})[\u{13430}-\u{1343f}]/u.test(prose))
+      errors.push(`${at}.description: no invisible format characters`);
+  }
   if (typeof m.author !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(m.author)) errors.push(`${at}.author: your GitHub handle`);
   if (!LICENSES.includes(m.license)) errors.push(`${at}.license: one of ${LICENSES.join(", ")}`);
   if (m.kind === "caption-style") captionStyle(errors, `${at}.content`, m.content);
@@ -178,10 +219,28 @@ export function checkManifest(m, at = "mod.json") {
   return errors;
 }
 
+// PNG chunk CRCs are the standard CRC-32 (polynomial 0xedb88320) over the
+// chunk type and data, the same check the sibling PNG validator in
+// protocol/spawn-backend/src/social/media-export.ts applies to every chunk.
+const PNG_CRC_TABLE = Uint32Array.from({ length: 256 }, (_, initial) => {
+  let value = initial;
+  for (let bit = 0; bit < 8; bit++)
+    value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+  return value >>> 0;
+});
+function pngCrc32(bytes, state = 0xffffffff) {
+  let crc = state;
+  for (const byte of bytes) crc = PNG_CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  return crc;
+}
+const pngCrc32Final = (state) => (state ^ 0xffffffff) >>> 0;
+
 // The chunk type alone is not image data: a VP8L chunk must start with
 // the 0x2f lossless signature byte, and a VP8 chunk must start with a
-// keyframe header (frame-type bit clear, the 9d 01 2a start code, and
-// non-zero 14-bit width/height). Anything else is a payload no WebP
+// keyframe header (frame-type bit clear, show_frame set, a defined
+// version, a first-partition size inside the chunk, the 9d 01 2a start
+// code, and non-zero 14-bit width/height -- the frame-tag fields the
+// social media validator already requires). Anything else is a payload no WebP
 // decoder can render, however well-formed the RIFF framing around it is.
 function webpImageChunkOk(type, data, length) {
   // The VP8L header is 5 bytes: the 0x2f signature, 14-bit width-1 and
@@ -192,7 +251,15 @@ function webpImageChunkOk(type, data, length) {
   if (type === "VP8L")
     return length >= 5 && data.length >= 5 && data[0] === 0x2f && (data[4] & 0xe0) === 0;
   if (type !== "VP8 " || length < 10 || data.length < 10) return false;
-  return (data[0] & 1) === 0 &&
+  // Frame tag (RFC 6386 section 9.1): 1 bit frame type, 3 bits
+  // version (0-3 defined), 1 bit show_frame, 19 bits first-partition
+  // size. A hidden frame, a reserved version or a partition running
+  // past the chunk is a bitstream libwebp refuses to decode.
+  const tag = data[0] | (data[1] << 8) | (data[2] << 16);
+  return (tag & 1) === 0 &&
+    (tag & 0x10) !== 0 &&
+    ((tag >>> 1) & 7) <= 3 &&
+    tag >>> 5 <= length - 10 &&
     data[3] === 0x9d && data[4] === 0x01 && data[5] === 0x2a &&
     (data.readUInt16LE(6) & 0x3fff) > 0 &&
     (data.readUInt16LE(8) & 0x3fff) > 0;
@@ -223,6 +290,216 @@ async function manifests(errors) {
   }
   return out.sort();
 }
+// Calibration numbers have no format-imposed range or precision limit.
+// Validate their ASCII grammar in bounded windows without rounding through
+// Number (which would turn positive 1e-999 into zero).
+async function pngNull(readAt, start, end) {
+  for (let at = start; at < end; at += 65_536) {
+    const bytes = await readAt(at, Math.min(65_536, end - at));
+    const nul = bytes.indexOf(0);
+    if (nul !== -1) return at + nul;
+    if (!bytes.length) break;
+  }
+  return -1;
+}
+async function pngFloatOk(readAt, start, end, positive = false) {
+  let state = "start", digits = false, nonzero = false, negative = false;
+  for (let at = start; at < end; at += 65_536) {
+    const bytes = await readAt(at, Math.min(65_536, end - at));
+    for (const b of bytes) {
+      if (b >= 48 && b <= 57) {
+        if (state === "exponent" || state === "exponent-sign") state = "exponent-digits";
+        else if (state !== "exponent-digits") {
+          digits = true; nonzero ||= b !== 48;
+          if (state === "start" || state === "sign") state = "integer";
+        }
+      } else if ((b === 43 || b === 45) && state === "start") {
+        negative = b === 45; state = "sign";
+      } else if ((b === 43 || b === 45) && state === "exponent") state = "exponent-sign";
+      else if (b === 46 && ["start", "sign", "integer"].includes(state)) state = "fraction";
+      else if ((b === 69 || b === 101) && digits && ["integer", "fraction"].includes(state)) state = "exponent";
+      else return false;
+    }
+  }
+  return digits && ["integer", "fraction", "exponent-digits"].includes(state) && (!positive || !negative && nonzero);
+}
+function pngKeywordOk(bytes) {
+  return bytes.length >= 1 && bytes.length <= 79 && bytes[0] !== 32 && bytes.at(-1) !== 32 &&
+    bytes.every((b, i) => (b >= 32 && b <= 126 || b >= 161) && !(b === 32 && bytes[i + 1] === 32));
+}
+async function pngCalibrationOk(type, readAt, start, length) {
+  const end = start + length;
+  if (type === "sCAL") {
+    const unit = (await readAt(start, 1))[0];
+    const sep = await pngNull(readAt, start + 1, end);
+    return (unit === 1 || unit === 2) && sep !== -1 &&
+      await pngFloatOk(readAt, start + 1, sep, true) && await pngFloatOk(readAt, sep + 1, end, true);
+  }
+  const head = await readAt(start, Math.min(length, 90));
+  const nameEnd = head.indexOf(0);
+  if (nameEnd < 1 || nameEnd > 79 || !pngKeywordOk(head.subarray(0, nameEnd)) || nameEnd + 11 > length) return false;
+  const equation = head[nameEnd + 9], count = head[nameEnd + 10];
+  if (equation > 3 || count !== [2, 3, 3, 4][equation] || head.readInt32BE(nameEnd + 1) === head.readInt32BE(nameEnd + 5)) return false;
+  let at = await pngNull(readAt, start + nameEnd + 11, end);
+  if (at === -1) return false;
+  // Unit names use Latin-1 text. They may be empty and contain spaces.
+  for (let p = start + nameEnd + 11; p < at; p += 65_536) {
+    const bytes = await readAt(p, Math.min(65_536, at - p));
+    if (bytes.some((b) => b < 32 || b > 126 && b < 161)) return false;
+  }
+  at++;
+  for (let i = 0; i < count; i++) {
+    const stop = i === count - 1 ? end : await pngNull(readAt, at, end);
+    if (stop < at || !await pngFloatOk(readAt, at, stop)) return false;
+    at = stop + 1;
+  }
+  return true;
+}
+
+// Inflate IDAT without retaining pixels. Check each pass's row boundaries,
+// filter bytes and exact decoded length; ignore unused compressed tail bytes
+// as PNG decoders are required to tolerate them in the final IDAT.
+async function pngImageDataOk(readAt, size, header) {
+  const width = header.readUInt32BE(16), height = header.readUInt32BE(20);
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[header[25]];
+  const depths = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
+  if (!width || !height || !(depths[header[25]] ?? []).includes(header[24]) || header[28] > 1) return false;
+  const patterns = header[28] === 1 ? [[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],[0,2,2,4],[1,0,2,2],[0,1,1,2]] : [[0,0,1,1]];
+  const passes = patterns.map(([x,y,dx,dy]) => {
+    const w = Math.max(0, Math.ceil((width - x) / dx)), rows = Math.max(0, Math.ceil((height - y) / dy));
+    return { rows: w ? rows : 0, bytes: Math.ceil(w * channels * header[24] / 8) };
+  }).filter((p) => p.rows);
+  const expected = passes.reduce((sum, p) => sum + p.rows * (p.bytes + 1), 0);
+  if (!Number.isSafeInteger(expected)) return false;
+  let pass = 0, row = 0, left = 0, total = 0;
+  async function* input() {
+    for (let at = 33; at + 12 <= size;) {
+      const chunk = await readAt(at, 8), length = chunk.readUInt32BE(0);
+      if (at + 12 + length > size) throw new Error("truncated PNG chunk");
+      if (chunk.toString("latin1", 4, 8) === "IDAT") {
+        for (let p = 0; p < length; p += 65_536)
+          yield await readAt(at + 8 + p, Math.min(65_536, length - p));
+      }
+      at += 12 + length;
+    }
+  }
+  try {
+    await pipeline(Readable.from(input()), createInflate(), new Writable({
+      write(bytes, _encoding, done) {
+        total += bytes.length;
+        if (total > expected) return done(new Error("too much PNG image data"));
+        let at = 0;
+        while (at < bytes.length) {
+          if (left === 0) {
+            if (bytes[at++] > 4 || pass >= passes.length) return done(new Error("invalid PNG filter"));
+            left = passes[pass].bytes;
+          }
+          const take = Math.min(left, bytes.length - at);
+          left -= take; at += take;
+          if (left === 0 && ++row === passes[pass].rows) { row = 0; pass++; }
+        }
+        done();
+      },
+    }));
+    return total === expected && pass === passes.length && left === 0;
+  } catch { return false; }
+}
+
+function webpDimensions(type, bytes) {
+  if (type === "VP8L") {
+    const packed = bytes.readUInt32LE(1);
+    return [1 + (packed & 0x3fff), 1 + ((packed >>> 14) & 0x3fff)];
+  }
+  return [bytes.readUInt16LE(6) & 0x3fff, bytes.readUInt16LE(8) & 0x3fff];
+}
+async function webpContainerOk(readAt, size, header) {
+  if (header.length < 20 || header.toString("latin1", 0, 4) !== "RIFF" ||
+      header.toString("latin1", 8, 12) !== "WEBP" || header.readUInt32LE(4) !== size - 8) return false;
+  const first = header.toString("latin1", 12, 16), extended = first === "VP8X";
+  if (!extended) {
+    if (!webpImageChunkOk(first, header.subarray(20), header.readUInt32LE(16))) return false;
+    let at = 20 + header.readUInt32LE(16) + (header.readUInt32LE(16) & 1);
+    // Unknown extension chunks are ignorable, but partial chunk headers,
+    // truncated payloads and a second image are not additional image data.
+    while (at < size) {
+      const h = await readAt(at, Math.min(8, size - at));
+      if (h.length !== 8 || ["VP8 ","VP8L","VP8X","ALPH","ICCP","EXIF","XMP ","ANIM","ANMF"].includes(h.toString("latin1",0,4))) return false;
+      at += 8 + h.readUInt32LE(4) + (h.readUInt32LE(4) & 1);
+    }
+    return at === size;
+  }
+  if (header.length < 30 || header.readUInt32LE(16) !== 10) return false;
+  const flags = header[20], animated = !!(flags & 2);
+  const canvas = [header.readUIntLE(24,3) + 1, header.readUIntLE(27,3) + 1];
+  let at = 30, imageCount = 0, frameCount = 0, animCount = 0, alpha = false;
+  const counts = { ICCP: 0, EXIF: 0, "XMP ": 0 };
+  const alphaOk = async (offset, length, width, height) => {
+    if (length < 2) return false;
+    const b = (await readAt(offset, 1))[0];
+    // Reserved bits are ignored by readers. Only the compression method
+    // changes the payload representation; raw alpha needs one byte/pixel.
+    return (b & 3) <= 1 && ((b & 3) !== 0 || length === 1 + width * height);
+  };
+  while (at < size) {
+    const h = await readAt(at, Math.min(8, size - at));
+    if (h.length !== 8) return false;
+    const type = h.toString("latin1",0,4), length = h.readUInt32LE(4), end = at + 8 + length;
+    if (end + (length & 1) > size) return false;
+    if (type === "VP8X") return false;
+    if (Object.hasOwn(counts, type)) {
+      // RFC 9649 permits readers to use the first ICCP/EXIF/XMP chunk
+      // and ignore subsequent copies. Only the first ICCP must precede
+      // image data; duplicate metadata cannot change the selected profile.
+      counts[type]++;
+      if (counts[type] === 1 && type === "ICCP" && (imageCount || frameCount)) return false;
+    } else if (type === "ALPH") {
+      if (animated || alpha || imageCount || !await alphaOk(at + 8, length, ...canvas)) return false;
+      alpha = true;
+    } else if (type === "VP8 " || type === "VP8L") {
+      const bytes = await readAt(at + 8, Math.min(10, length));
+      if (animated || ++imageCount > 1 || !webpImageChunkOk(type, bytes, length) || type === "VP8L" && alpha) return false;
+      const dims = webpDimensions(type, bytes);
+      if (dims[0] !== canvas[0] || dims[1] !== canvas[1]) return false;
+    } else if (type === "ANIM") {
+      // With Animation clear, readers MUST ignore this chunk. Still
+      // images can carry an unused animation-control chunk at the tail.
+      if (animated && (++animCount > 1 || frameCount || length !== 6)) return false;
+    } else if (type === "ANMF") {
+      if (!animated || animCount !== 1 || length < 16) return false;
+      frameCount++;
+      const frame = await readAt(at + 8, 16);
+      const width = frame.readUIntLE(6,3) + 1, height = frame.readUIntLE(9,3) + 1;
+      if (2 * frame.readUIntLE(0,3) + width > canvas[0] || 2 * frame.readUIntLE(3,3) + height > canvas[1]) return false;
+      let sub = at + 24, images = 0, frameAlpha = false;
+      while (sub < end) {
+        const sh = await readAt(sub, Math.min(8, end - sub));
+        if (sh.length !== 8) return false;
+        const st = sh.toString("latin1",0,4), sl = sh.readUInt32LE(4);
+        if (sub + 8 + sl + (sl & 1) > end) return false;
+        if (st === "ALPH") {
+          if (frameAlpha || images || !await alphaOk(sub + 8, sl, width, height)) return false;
+          frameAlpha = true;
+        } else if (st === "VP8 " || st === "VP8L") {
+          const bytes = await readAt(sub + 8, Math.min(10, sl));
+          if (++images > 1 || !webpImageChunkOk(st, bytes, sl) || st === "VP8L" && frameAlpha) return false;
+          const dims = webpDimensions(st, bytes);
+          if (dims[0] !== width || dims[1] !== height) return false;
+        } else if (!images || ["VP8X","ANIM","ANMF","ICCP","EXIF","XMP "].includes(st)) return false;
+        // RFC 9649 permits unknown chunks after a frame's bitstream.
+        sub += 8 + sl + (sl & 1);
+      }
+      if (images !== 1 || sub !== end) return false;
+      alpha ||= frameAlpha;
+    }
+    at = end + (length & 1);
+  }
+  // The VP8L alpha hint is not a reliable transparency test; readers must
+  // not use it in place of decoding. ALPH and metadata chunks are explicit.
+  return at === size && (animated ? frameCount > 0 && animCount === 1 : imageCount === 1) &&
+    (!alpha || !!(flags & 16)) && !!counts.ICCP === !!(flags & 32) &&
+    !!counts.EXIF === !!(flags & 8) && !!counts["XMP "] === !!(flags & 4);
+}
+
 async function main() {
   const errors = [];
   const files = process.argv.length > 2 ? process.argv.slice(2) : await manifests(errors);
@@ -279,10 +556,54 @@ async function main() {
       // header too, and for PNG the closing IEND chunk at the end of file.
       let header = Buffer.alloc(0);
       let hasPngIdat = false;
+  let pngChunkWalkEnd = -1;
       let hasPngPlte = false;
       let pngPlteCount = 0;
       let pngPlteLength = 0;
+      let pngTrnsCount = 0;
+      let pngTrnsLength = 0;
+      let pngTrnsMisplaced = false;
+      let pngPlteMisplaced = false;
+      let pngBkgdCount = 0;
+      let pngBkgdLength = 0;
+      let pngBkgdIndex = 0;
+      let pngBkgdMisplaced = false;
+      let pngHistCount = 0;
+      let pngHistLength = 0;
+      let pngHistMisplaced = false;
       let hasPngDuplicateIhdr = false;
+      let sawPngIdat = false;
+      let pngIdatEnded = false;
+      let hasPngSplitIdat = false;
+      let hasPngBadChunkType = false;
+      let pngPhysCount = 0;
+      let pngPhysOk = true;
+      let pngTimeCount = 0;
+      let pngTimeOk = true;
+      const pngCalibrationCounts = { sCAL: 0, pCAL: 0 };
+      let pngCalibrationValid = true;
+      const pngColorCounts = { gAMA: 0, cHRM: 0, sRGB: 0 };
+      let pngColorValid = true;
+      let pngPixelsValid = false;
+      let pngOffsCount = 0;
+      let pngOffsOk = true;
+      let pngSterCount = 0;
+      let pngSterOk = true;
+      let pngActlCount = 0;
+      let pngApngFrames = 0;
+      let pngFctlCount = 0;
+      let pngApngSequence = 0;
+      let pngApngOk = true;
+      let pngApngFrameHasData = false;
+      let pngApngFrameUsesIdat = false;
+      let hasPngBadProfileChunk = false;
+      let hasPngBadTextChunk = false;
+      const pngSuggestedPalettes = new Set();
+      let hasPngBadCriticalCrc = false;
+      let hasPngEarlyIend = false;
+      const pngProfileChunkCounts = { iCCP: 0, sBIT: 0 };
+      let hasPngBadHdrExifChunk = false;
+      const pngHdrExifChunkCounts = { cICP: 0, mDCV: 0, cLLI: 0, eXIf: 0 };
       let hasWebpImageChunk = false;
       let tail = Buffer.alloc(0);
       let size = 0;
@@ -327,18 +648,49 @@ async function main() {
             while (offset + 8 <= size - 12) {
               const chunk = await readAt(offset, 8);
               if (chunk.length < 8) break;
-              const chunkLength = chunk.readUInt32BE(0);
+              const chunkLength = chunk.readUInt32BE(0); const chunkType = chunk.toString("ascii", 4, 8);
               // The complete chunk (header, declared data, CRC) must end
               // before the closing IEND; a truncated IDAT is not image data.
-              if (offset + 12 + chunkLength > size - 12) break;
-              const chunkType = chunk.toString("ascii", 4, 8);
+              if (offset + 12 + chunkLength > size - 12) {
+                      if (Object.hasOwn(pngProfileChunkCounts, chunkType)) hasPngBadProfileChunk = true;
+                if (Object.hasOwn(pngHdrExifChunkCounts, chunkType)) hasPngBadHdrExifChunk = true;
+                break;
+              }
+              // PNG chunk types are four ASCII letters, and the case of the
+              // first letter is the ancillary bit: an unknown chunk with an
+              // uppercase first letter is critical, and a decoder that does
+              // not understand it must refuse the image, however valid the
+              // IHDR, IDAT and IEND look. Unknown ancillary chunks
+              // (lowercase first letter) may be skipped safely.
+              if (!/^[A-Za-z]{4}$/.test(chunkType) ||
+                  (/^[A-Z]/.test(chunkType) &&
+                    !["IHDR", "PLTE", "IDAT", "IEND"].includes(chunkType))) {
+                hasPngBadChunkType = true;
+              }
               // IEND ends the PNG datastream: an IDAT after it is outside
               // the image, so it cannot supply the image data required
               // above, however the file ends.
-              if (chunkType === "IEND") break;
+              if (chunkType === "IEND") { if (offset !== size - 12) hasPngEarlyIend = true; break; }
+              // PLTE and IDAT are critical chunks like IHDR: a stored CRC
+              // that disagrees with the type+data is one a decoder must
+              // refuse, so verify it (in window-sized slices, never loading
+              // a large IDAT whole) instead of publishing a corrupt preview.
+              // Ancillary chunk CRCs stay unverified, as before.
+              if (chunkType === "PLTE" || chunkType === "IDAT") {
+                let crc = pngCrc32(chunk.subarray(4, 8));
+                for (let done = 0; done < chunkLength; done += 65_536) {
+                  const slice = await readAt(offset + 8 + done, Math.min(65_536, chunkLength - done));
+                  if (slice.length === 0) { hasPngBadCriticalCrc = true; break; }
+                  crc = pngCrc32(slice, crc);
+                }
+                const stored = await readAt(offset + 8 + chunkLength, 4);
+                if (stored.length < 4 || pngCrc32Final(crc) !== stored.readUInt32BE(0))
+                  hasPngBadCriticalCrc = true;
+              }
               // Indexed color (type 3) is meaningless without its palette:
               // PLTE must precede IDAT, hold whole RGB triples, and name at
               // most 256 entries.
+          // tRNS must follow PLTE, so a PLTE after tRNS misplaces it.
               // PNG allows exactly one IHDR, as the first chunk (already
               // checked above): a second one anywhere before the closing
               // IEND, before or after IDAT, is not a renderable preview.
@@ -355,77 +707,339 @@ async function main() {
                 // well-sized one.
                 pngPlteCount += 1;
                 pngPlteLength = chunkLength;
+                if (pngTrnsCount > 0) pngTrnsMisplaced = true;
+                if (hasPngIdat || sawPngIdat || pngBkgdCount > 0 || pngHistCount > 0) pngPlteMisplaced = true;
                 if (!hasPngIdat && chunkLength > 0 && chunkLength % 3 === 0 && chunkLength <= 768) {
                   hasPngPlte = true;
                 }
               }
-              if (chunkLength > 0 && chunkType === "IDAT") {
-                hasPngIdat = true;
+              if (chunkType === "tRNS") {
+                // PNG allows at most one tRNS, after PLTE and before IDAT.
+                // Its length is fixed by color type (checked below), so
+                // record every one instead of only noting a well-sized one.
+                pngTrnsCount += 1;
+                pngTrnsLength = chunkLength;
+                if (sawPngIdat) pngTrnsMisplaced = true;
+              }
+              // bKGD and hIST describe the palette, so either after IDAT is
+              // misplaced (a PLTE after either is marked misplaced above);
+              // their lengths are checked against the palette and colour
+              // type in the isPng conjunction below.
+              if (chunkType === "bKGD") {
+                pngBkgdCount += 1;
+                pngBkgdLength = chunkLength;
+                pngBkgdIndex = chunkLength > 0 ? (await readAt(offset + 8, 1))[0] ?? 0 : 0;
+                if (hasPngIdat || sawPngIdat) pngBkgdMisplaced = true;
+              }
+              if (chunkType === "hIST") {
+                pngHistCount += 1;
+                pngHistLength = chunkLength;
+                if (hasPngIdat || sawPngIdat) pngHistMisplaced = true;
+              }
+              // pHYs and tIME are singletons. pHYs (9 bytes: two pixel counts
+              // and a unit byte, 0 or 1) must precede IDAT; tIME (7 bytes) may
+              // sit either side of IDAT, but its fields must be a real time.
+              if (chunkType === "pHYs") {
+                pngPhysCount += 1;
+                if (hasPngIdat || sawPngIdat || chunkLength !== 9) pngPhysOk = false;
+                else {
+                  const data = await readAt(offset + 8, 9);
+                  if (data.length < 9 || data[8] > 1) pngPhysOk = false;
+                }
+              }
+              if (chunkType === "tIME") {
+                pngTimeCount += 1;
+                if (chunkLength !== 7) pngTimeOk = false;
+                else {
+                  const data = await readAt(offset + 8, 7);
+                  const year = data.length === 7 ? data.readUInt16BE(0) : 0;
+                  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+                  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+                  if (
+                    data.length < 7 ||
+                    data[2] < 1 || data[2] > 12 ||
+                    data[3] < 1 || data[3] > days[data[2] - 1] ||
+                    data[4] > 23 || data[5] > 59 || data[6] > 60
+                  )
+                    pngTimeOk = false;
+                }
+              }
+              if (Object.hasOwn(pngCalibrationCounts, chunkType)) {
+                pngCalibrationCounts[chunkType]++;
+                if (sawPngIdat || pngCalibrationCounts[chunkType] > 1 ||
+                    !await pngCalibrationOk(chunkType, readAt, offset + 8, chunkLength)) pngCalibrationValid = false;
+              }
+              if (Object.hasOwn(pngColorCounts, chunkType)) {
+                pngColorCounts[chunkType]++;
+                const expected = { gAMA: 4, cHRM: 32, sRGB: 1 }[chunkType];
+                if (pngColorCounts[chunkType] > 1 || pngPlteCount > 0 || sawPngIdat || chunkLength !== expected)
+                  pngColorValid = false;
+                else if (chunkType === "sRGB" && (await readAt(offset + 8, 1))[0] > 3) pngColorValid = false;
+                else if (chunkType === "gAMA" && (await readAt(offset + 8, 4)).readUInt32BE(0) === 0) pngColorValid = false;
+              }
+              if (chunkType === "oFFs") {
+                pngOffsCount += 1;
+                if (hasPngIdat || sawPngIdat || chunkLength !== 9) pngOffsOk = false;
+                else {
+                  const data = await readAt(offset + 8, 9);
+                  if (data.length < 9 || data[8] > 1) pngOffsOk = false;
+                }
+              }
+              if (chunkType === "sTER") {
+                pngSterCount += 1;
+                if (hasPngIdat || sawPngIdat || chunkLength !== 1) pngSterOk = false;
+                else {
+                  const data = await readAt(offset + 8, 1);
+                  if (data.length < 1 || data[0] > 1) pngSterOk = false;
+                }
+              }
+              // APNG animation chunks are ancillary, so a static PNG decoder
+              // would skip them, but a preview that claims to be animated must
+              // still be a well-formed animation: one acTL before IDAT, an
+              // fcTL for every declared frame, frame data for each fcTL (the
+              // IDAT sequence for a first frame declared before IDAT, fdAT
+              // chunks afterwards), and fcTL/fdAT sequence numbers running
+              // 0, 1, 2, ... with no gaps or repeats.
+              if (chunkType === "acTL") {
+                pngActlCount += 1;
+                if (pngActlCount > 1 || sawPngIdat || chunkLength !== 8) {
+                  pngApngOk = false;
+                } else {
+                  const actl = await readAt(offset + 8, 8);
+                  pngApngFrames = actl.readUInt32BE(0);
+                  if (pngApngFrames === 0) pngApngOk = false;
+                }
+              } else if (chunkType === "fcTL") {
+                pngFctlCount += 1;
+                if (
+                  pngActlCount !== 1 ||
+                  chunkLength !== 26 ||
+                  pngFctlCount > pngApngFrames ||
+                  (pngFctlCount > 1 && !pngApngFrameHasData)
+                ) {
+                  pngApngOk = false;
+                }
+                if (chunkLength === 26) {
+                  const fctl = await readAt(offset + 8, 26);
+                  if (fctl.readUInt32BE(0) !== pngApngSequence) pngApngOk = false;
+                  const frameWidth = fctl.readUInt32BE(4);
+                  const frameHeight = fctl.readUInt32BE(8);
+                  const frameX = fctl.readUInt32BE(12);
+                  const frameY = fctl.readUInt32BE(16);
+                  if (
+                    frameWidth === 0 ||
+                    frameHeight === 0 ||
+                    frameX + frameWidth > header.readUInt32BE(16) ||
+                    frameY + frameHeight > header.readUInt32BE(20) ||
+                    fctl[24] > 2 ||
+                    fctl[25] > 1 ||
+                    (!sawPngIdat &&
+                      (frameWidth !== header.readUInt32BE(16) ||
+                        frameHeight !== header.readUInt32BE(20) ||
+                        frameX !== 0 ||
+                        frameY !== 0))
+                  ) {
+                    pngApngOk = false;
+                  }
+                }
+                pngApngSequence += 1;
+                pngApngFrameHasData = false;
+                pngApngFrameUsesIdat = !sawPngIdat;
+              } else if (chunkType === "fdAT") {
+                if (
+                  pngActlCount !== 1 ||
+                  pngFctlCount === 0 ||
+                  pngApngFrameUsesIdat ||
+                  !sawPngIdat ||
+                  chunkLength < 4
+                ) {
+                  pngApngOk = false;
+                }
+                if (chunkLength >= 4) {
+                  const fdat = await readAt(offset + 8, 4);
+                  if (fdat.readUInt32BE(0) !== pngApngSequence) pngApngOk = false;
+                }
+                pngApngSequence += 1;
+                if (chunkLength > 4) pngApngFrameHasData = true;
+              } else if (
+                chunkType === "IDAT" &&
+                pngApngFrameUsesIdat &&
+                chunkLength > 0
+              ) {
+        pngApngFrameHasData = true;
+      }
+              if (Object.hasOwn(pngProfileChunkCounts, chunkType)) {
+                pngProfileChunkCounts[chunkType] += 1;
+                const data = await readAt(offset + 8, Math.min(chunkLength, 82));
+                const sbitLength = { 0: 1, 2: 3, 3: 3, 4: 2, 6: 4 }[header[25]];
+                const iccpNameEnd = data.indexOf(0);
+                const iccpOk =
+                  chunkType !== "iCCP" ||
+                  (iccpNameEnd >= 1 &&
+                    iccpNameEnd <= 79 &&
+                    chunkLength > iccpNameEnd + 2 &&
+                    data[iccpNameEnd + 1] === 0 &&
+                    [...data.subarray(0, iccpNameEnd)].every(
+                      (b, i, a) =>
+                        (b >= 32 && b <= 126 || b >= 161) &&
+                        !(b === 32 && (i === 0 || i === a.length - 1 || a[i - 1] === 32)),
+                    ));
+                const sbitOk =
+                  chunkType !== "sBIT" ||
+                  (chunkLength === sbitLength &&
+                    [...data].every((b) => b >= 1 && b <= (header[25] === 3 ? 8 : header[24])));
+                if (
+                  pngProfileChunkCounts[chunkType] > 1 ||
+                  pngPlteCount > 0 ||
+                  hasPngIdat ||
+                  sawPngIdat ||
+                  !iccpOk ||
+                  !sbitOk
+                )
+                  hasPngBadProfileChunk = true;
+              }
+              // PNG third-edition HDR/EXIF ancillary chunks, as the sibling
+              // social media validator requires: each appears at most once,
+              // cICP/mDCV/cLLI precede PLTE and IDAT, and eXIf precedes
+              // IDAT. Their payloads have fixed shapes (cICP 4 bytes with
+              // matrix coefficients 0 for RGB and a 0/1 range flag, mDCV
+              // 24 bytes with chromaticities stored x50000, cLLI 8 bytes,
+              // eXIf a TIFF header), so a duplicated, misplaced or
+              // truncated one is not a preview a decoder can use as named.
+              if (Object.hasOwn(pngHdrExifChunkCounts, chunkType)) {
+                pngHdrExifChunkCounts[chunkType] += 1;
+                const data = await readAt(offset + 8, Math.min(chunkLength, 24));
+                let shapeOk;
+                if (chunkType === "cICP")
+                  shapeOk = chunkLength === 4 && data.length >= 4 && data[2] === 0 && data[3] <= 1;
+                else if (chunkType === "cLLI")
+                  shapeOk = chunkLength === 8;
+                else if (chunkType === "mDCV")
+                  shapeOk = chunkLength === 24 && data.length >= 24 &&
+                    Array.from({ length: 8 }, (_, i) => data.readUInt16BE(2 * i))
+                      .every((value) => value <= 50000);
+                else {
+                  const little = data[0] === 0x49 && data[1] === 0x49;
+                  const big = data[0] === 0x4d && data[1] === 0x4d;
+                  const ifd = data.length >= 8
+                    ? (little ? data.readUInt32LE(4) : data.readUInt32BE(4))
+                    : 0;
+                  shapeOk = chunkLength >= 8 && data.length >= 8 && (little || big) &&
+                    (little
+                      ? data[2] === 42 && data[3] === 0
+                      : data[2] === 0 && data[3] === 42) &&
+                    ifd >= 8 && ifd + 2 <= chunkLength;
+                }
+                if (
+                  pngHdrExifChunkCounts[chunkType] > 1 ||
+                  (chunkType !== "eXIf" && pngPlteCount > 0) ||
+                  hasPngIdat ||
+                  sawPngIdat ||
+                  !shapeOk
+                )
+                  hasPngBadHdrExifChunk = true;
+              }
+              if (["tEXt", "zTXt", "iTXt", "sPLT"].includes(chunkType)) {
+                // Text chunks and sPLT (ISO/IEC 15948) open with a 1-79
+                // byte printable Latin-1 keyword (the palette name for
+                // sPLT): no leading, trailing or consecutive spaces, then
+                // a null separator -- the same rule the social media
+                // validator applies. The walk used to step over these
+                // chunks unchecked, so a keyword with no separator, an
+                // over-long keyword or a malformed body published as a
+                // valid preview. The keyword decision needs only the
+                // first 82 bytes; the iTXt fields after it are scanned
+                // in window-sized slices, never loading a large chunk.
+                const head = await readAt(offset + 8, Math.min(chunkLength, 82));
+                const separator = head.indexOf(0);
+                const keyword = separator === -1 ? head : head.subarray(0, separator);
+                let textOk =
+                  separator >= 1 &&
+                  separator <= 79 &&
+                  [...keyword].every((b) => (b >= 32 && b <= 126) || b >= 161) &&
+                  keyword[0] !== 32 &&
+                  keyword[keyword.length - 1] !== 32 &&
+                  ![...keyword].some((b, i) => b === 32 && keyword[i + 1] === 32);
+                const body = separator + 1;
+                if (textOk && chunkType === "zTXt") {
+                  // One compression-method byte (0 = deflate) and
+                  // compressed text.
+                  textOk = body + 1 < chunkLength && head[body] === 0;
+                } else if (textOk && chunkType === "sPLT") {
+                  // A suggested palette precedes IDAT, its name is unique
+                  // among sPLT chunks, and the entries after the 8/16
+                  // sample-depth byte are whole 6-byte (8-bit) or 10-byte
+                  // (16-bit) RGBA+frequency records.
+                  const name = keyword.toString("latin1");
+                  const entry = head[body] === 8 ? 6 : head[body] === 16 ? 10 : 0;
+                  textOk =
+                    !sawPngIdat &&
+                    !pngSuggestedPalettes.has(name) &&
+                    entry > 0 &&
+                    chunkLength - body - 1 >= 0 &&
+                    (chunkLength - body - 1) % entry === 0;
+                  pngSuggestedPalettes.add(name);
+                } else if (textOk && chunkType === "iTXt") {
+                  // Compression flag (0/1), compression method (0), a
+                  // null-terminated language tag, a null-terminated
+                  // UTF-8 translated keyword, then UTF-8 text (only
+                  // uncompressed text can be UTF-8-validated directly).
+                  textOk = body + 1 < chunkLength && head[body] <= 1 && (head[body] === 0 || head[body + 1] === 0);
+                  if (textOk) {
+                    const scanNull = async (from, asciiOnly = false) => {
+                      for (let at = from; at < chunkLength; at += 65_536) {
+                        const slice = await readAt(offset + 8 + at, Math.min(65_536, chunkLength - at));
+                        const nul = slice.indexOf(0);
+                        const field = nul === -1 ? slice : slice.subarray(0, nul);
+                        if (asciiOnly && field.some((byte) => !(byte === 45 || byte >= 48 && byte <= 57 || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122))) return -1;
+                        if (nul !== -1) return at + nul;
+                        if (slice.length === 0) break;
+                      }
+                      return -1;
+                    };
+                    const languageEnd = await scanNull(body + 2, true);
+                    const translatedEnd = languageEnd === -1 ? -1 : await scanNull(languageEnd + 1);
+                    textOk = translatedEnd !== -1;
+                    if (textOk) {
+                      const decoder = new TextDecoder("utf-8", { fatal: true });
+                      try {
+                        for (let at = languageEnd + 1; at < translatedEnd; at += 65_536)
+                          decoder.decode(
+                            await readAt(offset + 8 + at, Math.min(65_536, translatedEnd - at)),
+                            { stream: true },
+                          );
+                        decoder.decode();
+                        if (head[body] === 0) {
+                          for (let at = translatedEnd + 1; at < chunkLength; at += 65_536) {
+                            const slice = await readAt(offset + 8 + at, Math.min(65_536, chunkLength - at));
+                            if (slice.includes(0)) throw new Error("NUL in iTXt text");
+                            decoder.decode(slice, { stream: true });
+                          }
+                          decoder.decode();
+                        }
+                      } catch {
+                        textOk = false;
+                      }
+                    }
+                  }
+                }
+                if (!textOk) hasPngBadTextChunk = true;
+              }
+              if (chunkType === "IDAT") {
+                if (pngIdatEnded) hasPngSplitIdat = true;
+                sawPngIdat = true;
+                if (chunkLength > 0) hasPngIdat = true;
+              } else if (sawPngIdat) {
+                pngIdatEnded = true;
               }
               offset += 12 + chunkLength;
             }
+            pngChunkWalkEnd = offset;
+            if (hasPngIdat && pngChunkWalkEnd === size - 12 && !hasPngBadCriticalCrc && !hasPngSplitIdat)
+              pngPixelsValid = await pngImageDataOk(readAt, size, header);
           }
-          // A lone VP8X canvas header carries no image data: walk the
-          // subchunks after it (RIFF chunks pad to even sizes) and require
-          // a VP8/VP8L image chunk with in-bounds, non-zero data. In an
-          // animated WebP the image chunk is not at the top level: it sits
-          // inside an ANMF frame chunk, after the 16-byte frame header
-          // (and an optional ALPH subchunk), so descend into ANMF too.
-          // The VP8X payload is exactly 10 bytes (flags, reserved bytes
-          // and the canvas size); a chunk naming any other length is not
-          // a VP8X header a decoder can read, whatever follows it.
-          // Frame data only counts for an animated image, though: RFC 9649
-          // requires the VP8X Animation flag and an ANIM chunk (the
-          // 6-byte background colour + loop count) before the frames.
-          // With the flag clear a decoder ignores ANIM/ANMF, so a still
-          // image whose only image data sits in ANMF renders nothing.
-          if (
-            preview.name === "preview.webp" &&
-            header.length >= 20 &&
-            header.toString("ascii", 12, 16) === "VP8X" &&
-            header.readUInt32LE(16) === 10
-          ) {
-            const vp8xLength = header.readUInt32LE(16);
-            const animationFlag = (header[20] & 0x02) !== 0;
-            let sawAnim = false;
-            let offset = 20 + vp8xLength + (vp8xLength % 2);
-            while (offset + 8 <= size) {
-              const chunk = await readAt(offset, 8);
-              if (chunk.length < 8) break;
-              const chunkLength = chunk.readUInt32LE(4);
-              if (offset + 8 + chunkLength > size) break;
-              const chunkType = chunk.toString("ascii", 0, 4);
-              if (["VP8 ", "VP8L"].includes(chunkType)) {
-                const head = await readAt(offset + 8, Math.min(10, chunkLength));
-                if (webpImageChunkOk(chunkType, head, chunkLength)) {
-                  hasWebpImageChunk = true;
-                  break;
-                }
-              }
-              if (chunkType === "ANIM" && chunkLength === 6) sawAnim = true;
-              if (chunkType === "ANMF" && chunkLength >= 16 && animationFlag && sawAnim) {
-                const frameEnd = offset + 8 + chunkLength;
-                let subOffset = offset + 8 + 16;
-                while (subOffset + 8 <= frameEnd) {
-                  const subChunk = await readAt(subOffset, 8);
-                  if (subChunk.length < 8) break;
-                  const subLength = subChunk.readUInt32LE(4);
-                  if (subOffset + 8 + subLength > frameEnd) break;
-                  const subType = subChunk.toString("ascii", 0, 4);
-                  if (["VP8 ", "VP8L"].includes(subType)) {
-                    const head = await readAt(subOffset + 8, Math.min(10, subLength));
-                    if (webpImageChunkOk(subType, head, subLength)) {
-                      hasWebpImageChunk = true;
-                      break;
-                    }
-                  }
-                  subOffset += 8 + subLength + (subLength % 2);
-                }
-                if (hasWebpImageChunk) break;
-              }
-              offset += 8 + chunkLength + (chunkLength % 2);
-            }
-          }
+          if (preview.name === "preview.webp")
+            hasWebpImageChunk = await webpContainerOk(readAt, size, header);
         } finally { await handle.close(); }
       } catch (error) {
         errors.push(`${relative(here, join(dir, preview.name))}: cannot read preview image (${error.message})`);
@@ -436,14 +1050,43 @@ async function main() {
       // type, compression and filter methods 0 only, and interlace 0 or 1.
       // A preview naming e.g. color type 1, or bit depth 4 for truecolor
       // with alpha, is a file no decoder can render, however plausible its
-      // signature, IDAT and IEND look.
+      // signature, IDAT and IEND look. The chunk CRC closing the IHDR
+      // (bytes 29-32, over the type and data at bytes 12-28) is checked
+      // for the same reason: a CRC error in the critical IHDR chunk is
+      // one a PNG decoder must refuse, so a preview whose stored CRC
+      // disagrees with its type+data would publish broken. The other
+      // critical chunks (PLTE, IDAT) get the same check in the walk
+      // above; ancillary chunk CRCs stay unverified, as before.
       const pngBitDepths = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
       const isPng = preview.name === "preview.png" && header.length >= 33 &&
         header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) &&
         header.readUInt32BE(8) === 13 && header.toString("ascii", 12, 16) === "IHDR" &&
-        hasPngIdat && !hasPngDuplicateIhdr &&
-        (header[25] !== 3 || hasPngPlte) &&
-        pngPlteCount <= 1 &&
+        pngCrc32Final(pngCrc32(header.subarray(12, 29))) === header.readUInt32BE(29) &&
+        hasPngIdat && pngChunkWalkEnd === size - 12 && !hasPngDuplicateIhdr && !hasPngSplitIdat && !hasPngBadChunkType && !hasPngBadProfileChunk && !hasPngBadTextChunk && !hasPngBadHdrExifChunk && !hasPngBadCriticalCrc && !hasPngEarlyIend &&
+        pngPixelsValid && pngColorValid && pngCalibrationValid &&
+        pngPhysCount <= 1 &&
+        pngPhysOk &&
+        pngTimeCount <= 1 &&
+        pngTimeOk &&
+        pngOffsCount <= 1 &&
+        pngOffsOk &&
+        pngSterCount <= 1 &&
+        pngSterOk &&
+        pngApngOk &&
+        (pngActlCount === 0 ||
+            (pngFctlCount === pngApngFrames && pngApngFrameHasData)) &&
+              (header[25] !== 3 || hasPngPlte) &&
+        !pngPlteMisplaced &&
+          !pngBkgdMisplaced &&
+          !pngHistMisplaced &&
+          pngBkgdCount <= 1 &&
+          (pngBkgdCount === 0 ||
+            (header[25] === 3
+              ? pngBkgdLength === 1 && pngBkgdIndex < pngPlteLength / 3
+              : pngBkgdLength === (header[25] === 0 || header[25] === 4 ? 2 : 6))) &&
+          pngHistCount <= 1 &&
+          (pngHistCount === 0 || (pngPlteCount === 1 && pngHistLength === (pngPlteLength / 3) * 2)) &&
+          pngPlteCount <= 1 &&
         (pngPlteCount === 0 ||
           (pngPlteLength > 0 &&
             pngPlteLength % 3 === 0 &&
@@ -451,23 +1094,20 @@ async function main() {
             header[25] !== 0 &&
             header[25] !== 4 &&
             (header[25] !== 3 || pngPlteLength / 3 <= 2 ** header[24]))) &&
+        pngTrnsCount <= 1 &&
+        !pngTrnsMisplaced &&
+        (pngTrnsCount === 0 ||
+          (header[25] === 0 && pngTrnsLength === 2) ||
+          (header[25] === 2 && pngTrnsLength === 6) ||
+          (header[25] === 3 &&
+            pngTrnsLength >= 1 &&
+            pngTrnsLength <= pngPlteLength / 3)) &&
         header.readUInt32BE(16) > 0 && header.readUInt32BE(16) < 0x80000000 &&
         header.readUInt32BE(20) > 0 && header.readUInt32BE(20) < 0x80000000 &&
         (pngBitDepths[header[25]] ?? []).includes(header[24]) &&
         header[26] === 0 && header[27] === 0 && header[28] <= 1 &&
         tail.equals(Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]));
-      // A 16-byte RIFF/WEBP/VP8 header has no chunk-size field or image data.
-      const isWebp = preview.name === "preview.webp" && header.length >= 20 &&
-        header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WEBP" &&
-        header.readUInt32LE(4) === size - 8 &&
-        header.readUInt32LE(16) > 0 &&
-        20 + header.readUInt32LE(16) <= size &&
-        (webpImageChunkOk(header.toString("ascii", 12, 16), header.subarray(20), header.readUInt32LE(16)) ||
-          // The VP8X payload is fixed by the WebP spec at exactly 10 bytes
-          // (flags, reserved, canvas width-1 and height-1): a shorter chunk
-          // carries no canvas size and a longer one is not a VP8X header a
-          // decoder accepts, however valid the image chunk after it is.
-          (header.toString("ascii", 12, 16) === "VP8X" && header.readUInt32LE(16) === 10 && hasWebpImageChunk));
+      const isWebp = preview.name === "preview.webp" && hasWebpImageChunk;
       if (!isPng && !isWebp)
         errors.push(`${relative(here, join(dir, preview.name))}: preview image must be a ${preview.name.endsWith(".png") ? "PNG" : "WebP"} file`);
     }
@@ -501,4 +1141,4 @@ function isCliEntry(entryArg = process.argv[1]) {
     return self === entry;
   }
 }
-if (isCliEntry()) await main();
+if (isCliEntry()) await main();   

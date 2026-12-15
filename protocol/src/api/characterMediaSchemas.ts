@@ -495,6 +495,17 @@ export const characterRecipe = z
         message: "Image recipe must not use a video reference mode",
       });
     }
+    // An empty reference_types list is the prompt-only spelling (with
+    // max_references 0, above); beside a positive reference budget it
+    // advertises references of no type, so refuse that pairing only.
+    if (value.max_references > 0 && value.reference_types?.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["reference_types"],
+        message:
+          "Recipe with a reference budget must name a reference type",
+      });
+    }
     if (value.max_references === 0 && (value.reference_types?.length ?? 0) > 0) {
       ctx.addIssue({
         code: "custom",
@@ -722,7 +733,12 @@ export const characterJob = z
         (ids) => new Set(ids).size === ids.length,
         "Duplicate artifact_id in artifact_ids",
       ),
-    error_code: z.string().nullable(),
+    // A non-null error_code must name an error: blank or blank-rendering
+    // only text (zero-width, braille blank, ...) is neither null nor a
+    // code, and trim() alone would let it through. Null stays valid in
+    // every state: settling a failed job's cost re-records it without a
+    // code, clearing error_code.
+    error_code: z.string().refine(hasVisibleText, "error_code must not be blank").nullable(),
     cancel_capability: z.literal("stop_future_steps_only"),
     bank_state: z.enum([
       "unacknowledged",
@@ -750,10 +766,20 @@ export const characterJob = z
         "Settled character job reservation must carry actual_micro_usd",
     },
   )
-  // error_code names the failure, as on a workflow step: a completed
-  // job carrying one reports two outcomes for one job, and a failed
-  // job without a visible one names no failure at all. Other states
-  // may still carry the last error they saw, so they stay unchanged.
+  .refine(
+    (value) =>
+      !(
+        (value.reservation === "settled" && value.bank_state === "released") ||
+        (value.reservation === "released" && value.bank_state === "settled")
+      ),
+    {
+      path: ["bank_state"],
+      message:
+        "character job reservation and bank_state must not settle opposite ways",
+    },
+  )
+  // Successful jobs do not carry an error. Failed jobs may have no code
+  // after native settlement re-observes the terminal state; null is valid.
   .superRefine((job, ctx) => {
     if (job.state === "completed" && job.error_code !== null)
       ctx.addIssue({
@@ -761,14 +787,12 @@ export const characterJob = z
         path: ["error_code"],
         message: "completed character jobs must not carry an error_code",
       });
-    if (
-      job.state === "failed" &&
-      (job.error_code === null || !hasVisibleText(job.error_code))
-    )
+    if (job.state === "completed" && job.artifact_ids.length === 0)
       ctx.addIssue({
         code: "custom",
-        path: ["error_code"],
-        message: "failed character jobs must include a visible error_code",
+        path: ["artifact_ids"],
+        message:
+          "completed character jobs must carry at least one artifact_id",
       });
   });
 export const characterStatus = z
@@ -779,6 +803,34 @@ export const characterStatus = z
       !value.job ||
       (value.workflow.job_id === value.job.job_id &&
         value.workflow.kind === value.job.kind),
+  )
+  .refine(
+    (value) => {
+      if (!value.job) return true;
+      const workflowState = value.workflow.state;
+      const jobState = value.job.state;
+      const terminalJobFor: Record<string, string> = {
+        succeeded: "completed",
+        failed: "failed",
+        cancelled: "cancelled",
+      };
+      if (
+        workflowState in terminalJobFor &&
+        (jobState === "completed" ||
+          jobState === "failed" ||
+          jobState === "cancelled") &&
+        terminalJobFor[workflowState] !== jobState
+      )
+        return false;
+      return !(
+        jobState === "expired" &&
+        (workflowState === "succeeded" || workflowState === "cancelled")
+      );
+    },
+    {
+      path: ["job", "state"],
+      message: "character workflow and job must not end opposite ways",
+    },
   );
 export const characterReview = z
   .object({

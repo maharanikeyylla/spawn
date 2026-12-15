@@ -53,6 +53,10 @@ import {
  *   record qualified under an older adapter revision cannot admit until
  *   reassessed, and retirement is enforced at qualification and at
  *   admission — a past-sunset endpoint never admits, assess cycle or not.
+ * - Applying a drift assessment binds the same way: an assessment computed
+ *   against a superseded record cannot invalidate or refresh the
+ *   replacement that reused its record id, and a fresh inspection of a
+ *   different endpoint cannot be applied to this record.
  */
 
 export const MONID_ENDPOINT_RECORD_VERSION = 'spawn.monid-endpoint-record.v1' as const;
@@ -429,6 +433,18 @@ function sunsetPassed(record: MonidQualifiedEndpointRecord, nowMs: number): bool
   return sunsetAt !== undefined && Date.parse(sunsetAt) <= nowMs;
 }
 
+function assertFreshInspectionMatches(
+  record: MonidQualifiedEndpointRecord,
+  fresh: MonidInspectedEndpoint,
+): void {
+  if (fresh.providerId !== record.providerId || fresh.endpointId !== record.endpointId) {
+    throw new MonidAdapterError(
+      'MONID_REGISTRY_MISMATCH',
+      'Monid fresh inspection does not name the record endpoint.',
+    );
+  }
+}
+
 /**
  * The qualified endpoint registry. Records are plain validated JSON, so a
  * registry can be serialized, stored, and re-parsed without losing the
@@ -482,7 +498,7 @@ export class MonidEndpointRegistry {
     if (input.billingBounds.maxCostMinor !== route.priceBound.maxCostMinor) {
       throw new MonidAdapterError('MONID_REGISTRY_MISMATCH', 'Monid billing bound does not match the route price bound.');
     }
-    if (inspected.price.pricing === 'fixed' && BigInt(inspected.price.amountMinor) > BigInt(input.billingBounds.maxCostMinor)) {
+    if ((inspected.price.pricingType === 'PER_CALL' || inspected.price.pricingType === 'PER_RESULT') && BigInt(inspected.price.amountMinor) > BigInt(input.billingBounds.maxCostMinor)) {
       throw new MonidAdapterError('MONID_REGISTRY_PRICE_EXCEEDS_BOUND', 'Monid fixed price exceeds the route price bound.');
     }
     // The review receipt is verified, not trusted: it must be well-formed,
@@ -593,6 +609,7 @@ export class MonidEndpointRegistry {
     fresh: MonidInspectedEndpoint,
     nowMs: number = Date.now(),
   ): MonidDriftAssessment {
+    assertFreshInspectionMatches(record, fresh);
     const details: string[] = [];
     let drift: MonidDriftKind = 'none';
     if (record.adapterRevision !== this.adapterRevision) {
@@ -628,7 +645,26 @@ export class MonidEndpointRegistry {
     };
   }
 
-  /** Apply an assessment to the stored record (invalidate, retire, or refresh metadata). */
+  /**
+   * Apply an assessment to the stored record (invalidate, retire, or refresh
+   * metadata). The assessment must be bound to the stored record it is
+   * applied to: the record id is derived from provider+endpoint and is
+   * reused when a replacement qualification overwrites an invalidated one,
+   * so an assessment computed against a superseded record (for example a
+   * retried assess/apply cycle that raced the re-qualification) must not
+   * invalidate or refresh its replacement. The fresh inspection must name
+   * the same endpoint, and the caller-supplied record must still match the
+   * stored identity the assessment was computed against — reviewed fields,
+   * method, price and the latest metadata observation. The assessment
+   * itself must also be the one this fresh inspection produces: a
+   * metadata-only assessment paired with a later schema-drifted inspection
+   * of the same endpoint would otherwise refresh the record past the
+   * schema drift and keep it qualified, and a schema assessment paired
+   * with a metadata-only inspection would invalidate it on evidence that
+   * never drifted. Recomputing here binds the pair; a mismatch (including
+   * a sunset that passed between assess and apply) fails closed and the
+   * caller re-assesses.
+   */
   applyAssessment(
     record: MonidQualifiedEndpointRecord,
     fresh: MonidInspectedEndpoint,
@@ -636,6 +672,41 @@ export class MonidEndpointRegistry {
   ): MonidQualifiedEndpointRecord {
     const stored = this.records.get(record.recordId);
     if (stored === undefined) throw new MonidAdapterError('MONID_REGISTRY_NOT_FOUND', 'Monid record is not in this registry.');
+    if (
+      assessment.recordId !== stored.recordId ||
+      fresh.providerId !== stored.providerId ||
+      fresh.endpointId !== stored.endpointId ||
+      record.providerId !== stored.providerId ||
+      record.endpointId !== stored.endpointId ||
+      record.routeId !== stored.routeId ||
+      record.adapterRevision !== stored.adapterRevision ||
+      record.schemaDigest !== stored.schemaDigest ||
+      record.reviewedMetadataDigest !== stored.reviewedMetadataDigest ||
+      record.inspectedMetadataDigest !== stored.inspectedMetadataDigest ||
+      record.inspectedAt !== stored.inspectedAt ||
+      record.method !== stored.method ||
+      canonicalJson(record.priceInterpretation) !== canonicalJson(stored.priceInterpretation) ||
+      record.billingBounds.maxCostMinor !== stored.billingBounds.maxCostMinor ||
+      canonicalJson(record.qualificationReceipt) !== canonicalJson(stored.qualificationReceipt)
+    ) {
+      throw new MonidAdapterError(
+        'MONID_REGISTRY_MISMATCH',
+        'Monid drift assessment is not bound to the stored record it would be applied to (stale or superseded assessment, or a fresh inspection of a different endpoint).',
+      );
+    }
+    const expected = this.assess(stored, fresh, this.now());
+    if (
+      assessment.drift !== expected.drift ||
+      assessment.invalidated !== expected.invalidated ||
+      !Array.isArray(assessment.details) ||
+      assessment.details.length !== expected.details.length ||
+      assessment.details.some((detail, index) => detail !== expected.details[index])
+    ) {
+      throw new MonidAdapterError(
+        'MONID_REGISTRY_MISMATCH',
+        'Monid drift assessment was not computed against this fresh inspection; re-assess before applying.',
+      );
+    }
     let updated: MonidQualifiedEndpointRecord;
     if (assessment.drift === 'retired') {
       updated = { ...stored, lifecycle: 'retired', invalidationReason: 'MONID_ENDPOINT_RETIRED' };

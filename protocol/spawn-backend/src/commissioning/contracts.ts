@@ -18,7 +18,7 @@ const MIME_TYPE_PATTERN =
   /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(?:[ \t]*;[ \t]*[A-Za-z0-9!#$&^_.+-]+=(?:[A-Za-z0-9!#$&^_.+-]+|"[^"\r\n\\]*"))*$/;
 
 const BLANK_RENDERING =
-  /[\p{Default_Ignorable_Code_Point}\u2800]/gu;
+  /[\p{Default_Ignorable_Code_Point}\u2800\p{Mn}\p{Me}]/gu;
 const boundedText = (max: number) =>
   z
     .string()
@@ -35,8 +35,11 @@ const boundedText = (max: number) =>
         // that property and is listed explicitly. U+11FF is NOT stripped:
         // it is HANGUL JONGSEONG SSANGNIEUN, a real trailing consonant
         // that renders visibly in isolation, so a value of only U+11FF
-        // has visible content. The original text is returned and stored
-        // unchanged.
+        // has visible content. Non-spacing/enclosing marks (Mn/Me) are
+        // stripped too: a value of only lone combining marks has no base
+        // character and names nothing, while marks on a visible base keep
+        // that base. Spacing marks (Mc) render on their own and stay. The
+        // original text is returned and stored unchanged.
         v.replace(BLANK_RENDERING, "").trim().length > 0 &&
         !LONE_SURROGATE.test(v) &&
         !FORBIDDEN_TEXT_CHARS.test(v) &&
@@ -114,6 +117,54 @@ export const inputReferenceSchema = z
   })
   .strict();
 
+// One acceptance test listed twice is one test, however it is padded
+// with blank rendering: the duplicate key strips blank-rendering
+// padding (the allowed joiners, Hangul/Braille fillers, whitespace and
+// format controls) at the edges and beside interior whitespace, where
+// it joins and renders nothing. A joiner between two letters (as in
+// Persian/Arabic text) is kept, so genuinely different tests stay
+// distinct. A compatibility respelling (fullwidth letters, a circled
+// digit, a vulgar fraction, a keycap) or a different internal
+// whitespace run renders as the same test too, like the room
+// question/heading duplicate keys, so NFKC folds it onto the plain
+// spelling; case stays distinct. Stored text is unchanged.
+// New-write only: retained terms keep the prior trim-only duplicate
+// key (see termsObject below).
+const ACCEPTANCE_TEST_BLANK_RENDERING =
+  "[\\p{Default_Ignorable_Code_Point}\\u2800\\p{Cc}\\uFFF9-\\uFFFB\\u{13430}-\\u{1343F}]";
+const acceptanceTestKey = (value: string): string =>
+  value
+    .replace(new RegExp(`${ACCEPTANCE_TEST_BLANK_RENDERING}+(?=\\p{White_Space})`, "gu"), "")
+    .replace(new RegExp(`(?<=\\p{White_Space})${ACCEPTANCE_TEST_BLANK_RENDERING}+`, "gu"), "")
+    .replace(
+      /^[\p{Default_Ignorable_Code_Point}\u2800\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]+|[\p{Default_Ignorable_Code_Point}\u2800\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]+$/gu,
+      "",
+    )
+    // Narrow the fold so different quantities stay different tests,
+    // like duplicateTextKey in backrooms/check.mjs: a vulgar fraction
+    // directly after a digit is a mixed number (1\u00BD is one and a
+    // half, not 11/2), so mark the whole-number boundary NFKC would
+    // erase, and a superscript or subscript is not its baseline
+    // character (x\u00B2 is not x\u2082 or x2), so mark its position.
+    // The private-use marks are stripped from the input first so
+    // literal text cannot forge them; a standalone fraction still
+    // folds to 1/2.
+    .replace(/[\ue000-\ue002]/gu, "")
+    .replace(/[\ufeff\u034f]/gu, "")
+    .replace(/([\p{Nd}\u24ea\u2460-\u2473\u3251-\u325f\u32b1-\u32bf\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u2080-\u2089](?:\ufe0e|\ufe0f)?\u20e3?)(?=[\u00bc-\u00be\u2150-\u215e\u2189])/gu, "$1\ue000")
+    .replace(/[\u00b9\u00b2\u00b3\u02b0-\u02b8\u02e0-\u02e4\u1d2c-\u1d61\u1d9b-\u1dbf\u2070\u2071\u2074-\u207f]/gu, "\ue001$&")
+    .replace(/[\u1d62-\u1d6a\u2080-\u208e\u2090-\u209c]/gu, "\ue002$&")
+    .normalize("NFKC")
+    // The division slash U+2215 reads as the plain slash, like the
+    // fraction slash U+2044 NFKC leaves in a vulgar fraction.
+    .replace(/[\u2044\u2215]/gu, "/")
+    // U+FEFF and U+034F render as nothing word-internally (and are
+    // not shaping joiners), so strip them before the whitespace
+    // collapse would turn U+FEFF into a word break.
+    .replace(/[\ufe0e\ufe0f\u20e3\ufeff\u034f]/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+
 // A term field's text rule depends on which side of the new-write boundary
 // the value crosses: new work orders go through `boundedText` (visible
 // content required), while terms the prior writer already accepted are
@@ -121,7 +172,11 @@ export const inputReferenceSchema = z
 // schemas are otherwise identical, so a retained term keeps its exact text
 // — and its digest — through the whole lifecycle (rndrntwrk review on
 // #1153). `text` is the rule for the field.
-const termsObject = (text: (max: number) => z.ZodType<string>) =>
+const termsObject = (
+  text: (max: number) => z.ZodType<string>,
+  acceptanceTestDuplicateKey: (value: string) => string = (value) =>
+    value.trim(),
+) =>
   z
   .object({
     schema_version: z.literal("work_order.v1"),
@@ -221,7 +276,7 @@ const termsObject = (text: (max: number) => z.ZodType<string>) =>
         message: "A required deliverable is necessary",
       });
     if (
-      new Set(v.acceptance_tests.map((x) => x.trim())).size !==
+      new Set(v.acceptance_tests.map(acceptanceTestDuplicateKey)).size !==
       v.acceptance_tests.length
     )
       ctx.addIssue({
@@ -231,14 +286,25 @@ const termsObject = (text: (max: number) => z.ZodType<string>) =>
       });
   });
 
-export const termsSchema = termsObject(boundedText);
+export const termsSchema = termsObject(boundedText, acceptanceTestKey).superRefine((v, ctx) => {
+  if (v.limits.max_depth === 0 && v.allowed_child_service_ids.length > 0)
+      ctx.addIssue({
+        code: "custom",
+        path: ["allowed_child_service_ids"],
+        message: "Child services require a positive max_depth",
+      });
+});
 
 /** Read variant of the terms for lifecycle re-reads (quote, digest,
 acceptance, manifest, review): retained terms keep decoding with their
 exact original text. Writes use the strict `termsSchema` above. */
 export const retainedTermsSchema = termsObject(retainedBoundedText);
 
-export const quoteSchema = z
+// The quote shape without the funding refine below, for
+// validateCommissionQuote / commissionOperationDigest: they parse
+// this shape so the UNFUNDED_QUOTE (409) assert keeps firing with
+// its established code instead of COMMISSION_CONTRACT_INVALID.
+export const quoteBaseSchema = z
   .object({
     schema_version: z.literal("commission_quote.v1"),
     quote_id: identifier,
@@ -253,6 +319,19 @@ export const quoteSchema = z
   })
   .strict()
   .refine((v) => v.expires_at > v.issued_at);
+
+export const quoteSchema = quoteBaseSchema.refine((v) => {
+    // validateCommissionQuote refuses a below-cost quote as
+    // UNFUNDED_QUOTE (recipient-funded v1 authorizes no sponsorship),
+    // and reserveInput already carries the same bound; a quote parsed
+    // or digested through this schema alone must not accept one.
+    if (
+      !/^[1-9][0-9]*$/.test(v.charge_max_micro_usd) ||
+      !/^[1-9][0-9]*$/.test(v.cost_max_micro_usd)
+    )
+      return true;
+    return BigInt(v.cost_max_micro_usd) <= BigInt(v.charge_max_micro_usd);
+});
 
 /** Internal authority receipts, never accepted directly from browser bodies. */
 export const acceptanceSchema = z
@@ -271,7 +350,11 @@ export const acceptanceSchema = z
   .strict()
   .refine((v) => v.expires_at > v.issued_at);
 
-export const artifactManifestSchema = z
+// The object shape without the uniqueness refine below, for
+// validateCandidateManifest: it parses this shape so its own
+// MANIFEST_DUPLICATE / CHECK_DUPLICATE asserts keep firing with
+// their established codes instead of COMMISSION_CONTRACT_INVALID.
+export const artifactManifestBaseSchema = z
   .object({
     schema_version: z.literal("commission_manifest.v1"),
     order_id: identifier,
@@ -319,6 +402,23 @@ export const artifactManifestSchema = z
       .max(32),
   })
   .strict();
+
+export const artifactManifestSchema = artifactManifestBaseSchema.refine(
+    // validateCandidateManifest refuses these as MANIFEST_DUPLICATE /
+    // CHECK_DUPLICATE: one deliverable delivered twice, one artifact
+    // delivering two deliverables, or one acceptance test checked
+    // twice leaves which entry the review judged ambiguous, so the
+    // schema alone must not accept them either. Acceptance tests
+    // compare trimmed, as work-order uniqueness does: the stored
+    // text and exact terms match stay verbatim.
+    (manifest) =>
+      new Set(manifest.items.map((item) => item.deliverable_name)).size ===
+        manifest.items.length &&
+      new Set(manifest.items.map((item) => item.artifact_id)).size ===
+        manifest.items.length &&
+      new Set(manifest.checks.map((check) => check.acceptance_test.trim())).size ===
+        manifest.checks.length,
+);
 
 export const reviewSchema = z
   .object({

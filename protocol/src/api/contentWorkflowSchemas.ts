@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { hasVisibleText } from "./visibleText";
 import { creatorDefinition } from "./creatorPipelineSchemas";
 
 // A summary may be omitted (empty after trimming stays allowed), but a
@@ -113,14 +114,15 @@ export const contentWorkflowOutput = z.discriminatedUnion("kind", [
     })
     .strict(),
 ]);
-export const contentWorkflowSource = z
+const isoDateTime = z.iso.datetime({ offset: true });
+const makeContentWorkflowSource = (timestamp: z.ZodType<string>) => z
   .object({
     run_id: id,
     pipeline_id: id,
     run_revision: revision,
     review_id: id,
     review_hash: digest,
-    run_updated_at: z.string(),
+    run_updated_at: timestamp,
     outputs: z
       .array(contentWorkflowOutput)
       .min(1)
@@ -158,6 +160,8 @@ export const contentWorkflowSource = z
       ),
   })
   .strict();
+export const contentWorkflowSource = makeContentWorkflowSource(isoDateTime);
+const storedContentWorkflowSource = makeContentWorkflowSource(z.string());
 export type ContentWorkflowSource = z.infer<typeof contentWorkflowSource>;
 
 // trim().min(1) alone accepts text made only of blank-rendering fillers
@@ -192,8 +196,23 @@ const visibleText = (max: number) =>
 // one list (the shot-id and question rules in roomSchemas compare
 // after NFC for the same reason). Stored entries keep the previous
 // rule below, so a retained entry is not stranded by this write rule.
-const workflowTagKey = (tag: string): string =>
+export const workflowTagKey = (tag: string): string =>
   tag
+    // Narrow the fold so different quantities stay different entries:
+    // a vulgar fraction directly after a digit is a mixed number
+    // (1\u00BD is one and a half, not 11/2), so mark the whole-number
+    // boundary NFKC would erase, and a superscript or subscript is not
+    // its baseline character (x\u00B2 is not x\u2082 or x2), so mark
+    // its position. The private-use marks are stripped from the input
+    // first so literal text cannot forge them; a standalone fraction
+    // still folds to 1/2. The whole digit may itself be a spelling
+    // that folds to the plain digit (circled, keycap, enclosed,
+    // mathematical), so the boundary check covers those too.
+    .replace(/[\ue000-\ue002]/gu, "")
+    .replace(/[\ufeff\u034f]/gu, "")
+    .replace(/([\p{Nd}\u24ea\u2460-\u2473\u3251-\u325f\u32b1-\u32bf\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u2080-\u2089](?:\ufe0e|\ufe0f)?\u20e3?)(?=[\u00bc-\u00be\u2150-\u215e\u2189])/gu, "$1\ue000")
+    .replace(/[\u00b9\u00b2\u00b3\u02b0-\u02b8\u02e0-\u02e4\u1d2c-\u1d61\u1d9b-\u1dbf\u2070\u2071\u2074-\u207f]/gu, "\ue001$&")
+    .replace(/[\u1d62-\u1d6a\u2080-\u208e\u2090-\u209c]/gu, "\ue002$&")
     .normalize("NFKC")
     // Whitespace controls separate words, so they become a space before
     // the strip below: stripping them first would key "deep\tfried" as
@@ -213,7 +232,7 @@ const workflowTagKey = (tag: string): string =>
     .replace(/\s+/gu, " ")
     .trim()
     .normalize("NFKC")
-    .replaceAll("\u2044", "/");
+    .replace(/[\u2044\u2215]/gu, "/");
 const workflowTags = z
   .array(visibleText(32))
   .max(8)
@@ -240,7 +259,7 @@ const storedWorkflowName = z
     const trimmed = value.trim().length;
     return trimmed >= 1 && trimmed <= 100;
   }, { message: "Stored name must trim to 1-100 characters" });
-const workflowEntry = (tags: typeof workflowTags | typeof storedWorkflowTags, name: z.ZodType<string>) => z
+const workflowEntry = (tags: typeof workflowTags | typeof storedWorkflowTags, name: z.ZodType<string>, timestamp: z.ZodType<string>, source: z.ZodType<ContentWorkflowSource>) => z
   .object({
     record_version: z.literal(1),
     workflow_id: id,
@@ -250,8 +269,8 @@ const workflowEntry = (tags: typeof workflowTags | typeof storedWorkflowTags, na
     tags,
     definition: creatorDefinition,
     definition_hash: digest,
-    source: contentWorkflowSource,
-    created_at: z.string(),
+    source,
+    created_at: timestamp,
   })
   .strict()
   .superRefine((entry, ctx) => {
@@ -283,12 +302,12 @@ const workflowEntry = (tags: typeof workflowTags | typeof storedWorkflowTags, na
       }
     }
   });
-export const contentWorkflowEntry = workflowEntry(workflowTags, visibleText(100));
+export const contentWorkflowEntry = workflowEntry(workflowTags, visibleText(100), isoDateTime, contentWorkflowSource);
 /** Reads an entry that is already stored. Entries saved before the
  * repeated-tag and visible-text rules may repeat a tag or have a
  * blank-rendering name; a new entry must not. Stored tags and names are
  * returned byte for byte. */
-export const storedContentWorkflowEntry = workflowEntry(storedWorkflowTags, storedWorkflowName);
+export const storedContentWorkflowEntry = workflowEntry(storedWorkflowTags, storedWorkflowName, z.string(), storedContentWorkflowSource);
 export type ContentWorkflowEntry = z.infer<typeof contentWorkflowEntry>;
 export const contentWorkflowSaveCommand = z
   .object({
@@ -341,6 +360,8 @@ const visibleOwnerId = z
 const contentWorkflowEvaluationBase = (
   notes: z.ZodType<string>,
   ownerId: z.ZodType<string> = visibleOwnerId,
+  timestamp: z.ZodType<string> = isoDateTime,
+  source: z.ZodType<ContentWorkflowSource> = contentWorkflowSource,
 ) =>
   z
   .object({
@@ -361,8 +382,8 @@ const contentWorkflowEvaluationBase = (
       })
       .strict(),
     evidence_class: z.literal("server_recorded_run_with_manual_review"),
-    source: contentWorkflowSource,
-    created_at: z.string(),
+    source,
+    created_at: timestamp,
   })
   .strict()
   .superRefine((evaluation, issue) => {
@@ -394,6 +415,8 @@ export const contentWorkflowEvaluation =
 export const storedContentWorkflowEvaluation = contentWorkflowEvaluationBase(
   storedEvaluationNotes,
   z.string().trim().min(1).max(200),
+  z.string(),
+  storedContentWorkflowSource,
 );
 export type ContentWorkflowEvaluation = z.infer<
   typeof contentWorkflowEvaluation
@@ -435,7 +458,7 @@ export const comfyGraphInspection = z
       .int()
       .nonnegative()
       .max(CONTENT_WORKFLOW_LIMITS.graphLinks),
-    signature_snapshot: z.string().max(200),
+    signature_snapshot: z.string().max(200).refine(hasVisibleText, "Text must contain visible characters"),
     classes: z
       .array(
         z
@@ -464,7 +487,7 @@ export const comfyGraphInspection = z
             severity: z.enum(["error", "warning"]),
             code: visibleText(80),
             node_id: z.string().max(160).optional(),
-            input: z.string().max(160).optional(),
+            input: z.string().max(160).refine(hasVisibleText, "Text must contain visible characters").optional(),
             message: visibleText(500),
           })
           .strict(),
@@ -474,9 +497,18 @@ export const comfyGraphInspection = z
       .array(visibleText(500))
       .min(1)
       .max(10)
-      .refine((items) => new Set(items).size === items.length, {
-        message: "Duplicate limitation entry in comfyGraphInspection",
-      }),
+      // Limitations are display text like tags, so uniqueness compares
+      // the same rendering fold (workflowTagKey): an internal
+      // whitespace run, a tab, a decomposed accent, an embedded
+      // invisible format character, or a compatibility spelling must
+      // not let the same limitation sit twice in the list.
+      .refine(
+        (items) =>
+          new Set(items.map(workflowTagKey)).size === items.length,
+        {
+          message: "Duplicate limitation entry in comfyGraphInspection",
+        },
+      ),
   })
   .strict()
   .superRefine((inspection, ctx) => {
@@ -692,6 +724,14 @@ export const contentWorkflowCatalog = z
     // are one entry, not two.
     const catalogueKey = (value: string): string =>
       value
+        // Same narrowing as workflowTagKey above: a mixed number or a
+        // script position is a different catalogue entry, not a
+        // respelling of the plain quantity.
+        .replace(/[\ue000-\ue002]/gu, "")
+        .replace(/[\ufeff\u034f]/gu, "")
+        .replace(/([\p{Nd}\u24ea\u2460-\u2473\u3251-\u325f\u32b1-\u32bf\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u2080-\u2089](?:\ufe0e|\ufe0f)?\u20e3?)(?=[\u00bc-\u00be\u2150-\u215e\u2189])/gu, "$1\ue000")
+        .replace(/[\u00b9\u00b2\u00b3\u02b0-\u02b8\u02e0-\u02e4\u1d2c-\u1d61\u1d9b-\u1dbf\u2070\u2071\u2074-\u207f]/gu, "\ue001$&")
+        .replace(/[\u1d62-\u1d6a\u2080-\u208e\u2090-\u209c]/gu, "\ue002$&")
         .normalize("NFKC")
         .replace(/[\t\n\v\f\r\u0085]/gu, " ")
         .replace(
@@ -701,7 +741,7 @@ export const contentWorkflowCatalog = z
         .replace(/\s+/gu, " ")
         .trim()
         .normalize("NFKC")
-        .replaceAll("\u2044", "/");
+        .replace(/[\u2044\u2215]/gu, "/");
     if (
       new Set(catalog.native_presets.map(catalogueKey)).size !==
       catalog.native_presets.length
@@ -729,5 +769,18 @@ export const contentWorkflowCatalog = z
         path: ["modules"],
         message: "Duplicate module id",
       });
+    // Authored display names share the existing quantity-preserving fold.
+    // Space-width fillers separate words; stored spellings remain untouched.
+    const labelKey = (value: string) => catalogueKey(
+      value.replace(/[\u2800\u115f\u1160\u3164\uffa0]/gu, " "),
+    );
+    if (new Set(catalog.providers.map((item) => labelKey(item.name))).size !== catalog.providers.length)
+      issue.addIssue({ code: "custom", path: ["providers"], message: "Duplicate provider name" });
+    if (new Set(catalog.modules.map((item) => labelKey(item.title))).size !== catalog.modules.length)
+      issue.addIssue({ code: "custom", path: ["modules"], message: "Duplicate module title" });
+    catalog.providers.forEach((provider, index) => {
+      if (new Set(provider.sources.map((item) => labelKey(item.label))).size !== provider.sources.length)
+        issue.addIssue({ code: "custom", path: ["providers", index, "sources"], message: "Duplicate source label in provider sources" });
+    });
   });
 export type ContentWorkflowCatalog = z.infer<typeof contentWorkflowCatalog>;

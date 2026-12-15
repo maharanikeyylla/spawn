@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { DomainError } from "../common";
+import { DomainError, parseCommissioningJson } from "../common";
 import { workerOutboundInit } from "../worker-fetch";
-import { boundedBytes } from "./request-body";
+import { boundedBytes, isJsonMediaType } from "./request-body";
 
 const origin = "https://www.bull.family";
 const key = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
@@ -26,7 +26,9 @@ const registrySchema = z.object({
       z.object({
         key,
         name: label,
-        id: z.number().int().nullable(),
+        // A numeric chain id is an EIP-155 identity: zero or negative
+        // names no chain, so it must not be published as chain_id.
+        id: z.number().int().positive().nullable(),
         status: key,
         stable: label,
         gas: label,
@@ -98,8 +100,23 @@ async function loadCatalog(read: typeof fetch) {
       void response.body?.cancel().catch(() => {});
       throw new Error("Bull registry unavailable");
     }
+    // The body is decoded as UTF-8 JSON below, so a reply not declared
+    // JSON (an HTML error page, a non-UTF-8 charset, a malformed or
+    // repeated parameter) must refuse rather than be qualified as the
+    // registry, like the Circle and CIMD provider readers.
+    if (!isJsonMediaType(response.headers.get("content-type"))) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("Bull registry unavailable");
+    }
     const bytes = await boundedBytes(new Response(response.body), 128 * 1024);
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    // Duplicate keys must refuse, not collapse last-wins: a registry
+    // carrying two supportedChains (or agreement contracts) would be
+    // qualified as the second while a reader that keeps the first sees
+    // a different registry. Same guard the Bull hiring-evidence reader
+    // already applies to its provider response.
+    return parseCommissioningJson(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    );
   }
 
   const [registry, project, x402, tokenTrade] = await Promise.all([
@@ -110,11 +127,28 @@ async function loadCatalog(read: typeof fetch) {
       tokenTradeSchema.parse(value),
     ),
   ]);
+  const registryChainNames = new Set<string>();
+  for (const chain of registry.chains) {
+    if (registryChainNames.has(chain.name))
+      throw new Error("Duplicate registry chain name");
+    registryChainNames.add(chain.name);
+  }
   const supportedChainKeys = new Set<string>();
+  const supportedChainIds = new Set<number>();
   for (const chain of registry.supportedChains) {
     if (supportedChainKeys.has(chain.key))
       throw new Error("Duplicate supported chain key");
     supportedChainKeys.add(chain.key);
+    // The numeric id is the chain's identity just as the key is: two
+    // entries under different keys naming one chain id can carry
+    // conflicting stable/gas/contract facts for the same chain, and
+    // both would be published with that chain_id. Null (a non-EVM
+    // chain) is not an identity and may repeat.
+    if (chain.id !== null) {
+      if (supportedChainIds.has(chain.id))
+        throw new Error("Duplicate supported chain id");
+      supportedChainIds.add(chain.id);
+    }
   }
   const connectivityByKey = new Map<
     string,

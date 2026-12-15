@@ -88,6 +88,7 @@ function hasControlChars(s) {
       (code >= 0x206a && code <= 0x206f) ||
       (code >= 0xfff9 && code <= 0xfffb) ||
       code === 0xe0001 || (code >= 0xe0020 && code <= 0xe007f) ||
+      (code >= 0x13430 && code <= 0x1343f) ||
       code === 0x200b || code === 0x2060 || code === 0xfeff ||
       code === 0x00ad || code === 0x034f || code === 0x180e
     ) return true;
@@ -109,13 +110,29 @@ function assertVisibleString(value, minLen, maxLen, reason) {
   const text = assertBoundedString(value, minLen, maxLen, reason);
   // Ignore invisible characters only for this check. Joiners in visible
   // text must remain intact for emoji sequences and shaped scripts.
-  if (!text.replace(/[\p{Default_Ignorable_Code_Point}\u2800\u115f\u3164\uffa0]/gu, '').trim()) {
+  if (!text.replace(/[\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\u2800\u115f\u3164\uffa0]/gu, '').trim()) {
     throw new Error(reason);
   }
   return text;
 }
 
 function assertNoSecrets(value, reason) {
+  // The final @ separates userinfo from the host; an earlier @ is part
+  // of the password. Only a complete placeholder exempts a credential.
+  for (const match of value.matchAll(/(?:\b[a-z][a-z0-9+.-]*:)?\/\/([^\s/?#]+)/gi)) {
+    const authority = match[1];
+    const at = authority.lastIndexOf('@');
+    if (at < 0) continue;
+    const userinfo = authority.slice(0, at);
+    const colon = userinfo.indexOf(':');
+    if (colon < 0) continue;
+    const rawPassword = userinfo.slice(colon + 1);
+    let password = rawPassword;
+    try { password = decodeURIComponent(password); } catch { /* Keep malformed escapes literal. */ }
+    if (rawPassword.length >= 8 && !/^(?:redacted|placeholder|changeme|example)$/i.test(password)) {
+      throw new Error(reason);
+    }
+  }
   for (const pattern of FORBIDDEN_SECRET_PATTERNS) {
     if (pattern.test(value)) throw new Error(reason);
   }
@@ -141,6 +158,13 @@ function validateRedirectUri(raw, loopbackMode) {
   if (url.protocol === 'https:') {
     if (isReservedHttpsHost(url.hostname)) {
       throw new Error('redirect_uri_https_host_invalid');
+    }
+    // Port 0 is reserved and can never be connected to (RFC 6335), so an
+    // https redirect naming it registers a callback no authorization
+    // response can ever reach. The loopback branch below already requires
+    // 1-65535; a non-default public port (e.g. 8443) stays valid.
+    if (url.port === '0') {
+      throw new Error('redirect_uri_https_port_invalid');
     }
     if (url.href !== raw) throw new Error('redirect_uri_non_canonical');
     return null;
@@ -438,13 +462,18 @@ function isReservedHttpsHost(hostname) {
   // underscore or empty labels, hyphen-edged labels and labels over 63
   // octets (or a name over 253) never carry a publicly trusted
   // certificate. IP literals are judged by the range checks below.
+  // The final label gets the same treatment: delegated TLDs are letters
+  // only (ccTLD/gTLD) or xn-- punycode for IDN TLDs, so a one-character
+  // final label, or one carrying a digit or a hyphen outside the xn--
+  // prefix (example.x, example.c0m, example.co-m), names a TLD that
+  // cannot exist either. Digit-bearing subdomains stay valid.
+  const labels = host.split('.');
   const invalidDnsName =
     !host.startsWith('[') &&
     !/^\d+\.\d+\.\d+\.\d+$/.test(host) &&
     (host.length > 253 ||
-      host
-        .split('.')
-        .some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)));
+      labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
+      !/^(?:[a-z]{2,}|xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)$/.test(labels.at(-1)));
   return (
     !host ||
     invalidDnsName ||
@@ -686,6 +715,72 @@ export function validateConnectorManifest(manifest, allowedScopes) {
       }
     }
     if (quote !== null) throw new Error('setup_command_shell_operator_forbidden');
+    // The endpoint/client/port scans below must see the words the shell
+    // will pass, not the raw spelling: a backslash escape or quote
+    // concatenation hides the joined word from a raw scan, so
+    // `https\://evil.example.com/mcp`, `--client\-id attacker` and
+    // `"https"://evil.example.com/mcp` all reach the host as the drifted
+    // value while no scan matches. Build the unquoted form the way the
+    // shell does: outside quotes a backslash quotes the next character,
+    // inside double quotes it only escapes $ ` " \ and newline, and
+    // inside single quotes it is literal. Quote characters themselves
+    // join their neighbours and drop out.
+    // Retain the first word as its own token while scanning: the flattened
+    // text discards the original boundaries, so splitting it afterwards
+    // would read "example-agent" out of `'example-agent ' ...`,
+    // `example-agent\ mcp ...` or `'' example-agent ...`, none of which
+    // runs the host binary. Only an unquoted space separates words (tab
+    // and newline are already refused as control characters, and other
+    // Unicode spaces are ordinary characters to the shell); a quoted or
+    // escaped space is part of the token, and an empty quoted string is
+    // a complete, empty first token.
+    let scanCommand = '';
+    let firstWord = null;
+    let firstWordDone = false;
+    const appendScan = (text) => {
+      scanCommand += text;
+      if (!firstWordDone) firstWord = (firstWord ?? '') + text;
+    };
+    quote = null;
+    for (let i = 0; i < setupCommand.length; i += 1) {
+      const ch = setupCommand[i];
+      if (quote === "'") {
+        if (ch === "'") quote = null;
+        else appendScan(ch);
+        continue;
+      }
+      if (ch === '\\' && i + 1 < setupCommand.length) {
+        const next = setupCommand[i + 1];
+        if (quote === '"' && !'$`"\\'.includes(next)) appendScan(ch);
+        else { appendScan(next); i += 1; }
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        if (quote === ch) quote = null;
+        else if (quote === null) {
+          quote = ch;
+          // Opening a quote starts the token even if it stays empty.
+          if (!firstWordDone && firstWord === null) firstWord = '';
+        } else appendScan(ch);
+        continue;
+      }
+      if (ch === ' ' && quote === null) {
+        scanCommand += ch;
+        if (firstWord !== null) firstWordDone = true;
+        continue;
+      }
+      appendScan(ch);
+    }
+    // The command word is part of that path too: every shipped
+    // setup_command starts with the host's own binary, named by host_id.
+    // An env-assignment prefix (LD_PRELOAD=...), a path-qualified binary
+    // (/tmp/evil), another host's binary, or an unrelated command would
+    // run something the manifest never declared, however conforming the
+    // arguments after it look, so the complete decoded first token must
+    // be exactly host_id.
+    if (firstWord !== hostId) {
+      throw new Error('setup_command_host_mismatch');
+    }
     // setup_command is the copy-paste path users actually run, and the host
     // never reads connector.json: a command naming another endpoint, client
     // id, or callback port than the manifest registers would connect the
@@ -698,7 +793,7 @@ export function validateConnectorManifest(manifest, allowedScopes) {
     // Lowercase only the scheme and authority before comparing, so the
     // declared endpoint in uppercase spelling stays accepted while the
     // case-sensitive path must still match exactly.
-    for (const url of setupCommand.match(/https?:\/\/[^\s'"]+/gi) ?? []) {
+    for (const url of scanCommand.match(/https?:\/\/[^\s'"]+/gi) ?? []) {
       const candidate = url
         .replace(/[),.;]+$/, '')
         .replace(/^https?:\/\/[^/?#]*/i, (authority) => authority.toLowerCase());
@@ -706,12 +801,12 @@ export function validateConnectorManifest(manifest, allowedScopes) {
         throw new Error('setup_command_endpoint_mismatch');
       }
     }
-    for (const match of setupCommand.matchAll(/--(?:oauth-)?client-id(?:=|\s+)(\S+)/g)) {
+    for (const match of scanCommand.matchAll(/--(?:oauth-)?client-id(?:=|\s+)(\S+)/g)) {
       if (match[1].replace(/^['"]|['"]$/g, '') !== clientId) {
         throw new Error('setup_command_client_id_mismatch');
       }
     }
-    for (const match of setupCommand.matchAll(
+    for (const match of scanCommand.matchAll(
       /--callback-port(?:=|\s+)("[^"]*"|'[^']*'|\S+)/g,
     )) {
       // The shell strips quotes, so a quoted port is still the port the
@@ -740,6 +835,7 @@ export function validateConnectorManifest(manifest, allowedScopes) {
     docsUrl.protocol !== 'https:' ||
     docsUrl.username ||
     docsUrl.password ||
+    docsUrl.port === '0' ||
     docsUrl.href !== docsUrlRaw ||
     isReservedHttpsHost(docsUrl.hostname)
   ) {
@@ -908,14 +1004,20 @@ async function main() {
 }
 
 function isCliEntry(entryArg) {
-  if (!entryArg) return false;
-  const self = fileURLToPath(import.meta.url);
-  const entry = resolve(entryArg);
-  try {
-    return realpathSync(self) === realpathSync(entry);
-  } catch {
-    return self === entry;
+  if (import.meta.main === true) return true;
+  if (!entryArg || process.execArgv.some(arg => /^(?:-[ep]+|--eval|--print)(?:=|$)/.test(arg))) return false;
+  const moduleUrl = new URL(import.meta.url);
+  let entryPath = entryArg, entrySuffix = '';
+  if (entryArg.startsWith('file:')) {
+    try {
+      const url = new URL(entryArg);
+      entrySuffix = url.search + url.hash;
+      entryPath = fileURLToPath(url);
+    } catch { return false; }
   }
+  if (moduleUrl.search + moduleUrl.hash !== entrySuffix) return false;
+  const self = fileURLToPath(moduleUrl), entry = resolve(entryPath);
+  try { return realpathSync(self) === realpathSync(entry); } catch { return self === entry; }
 }
 
 if (isCliEntry(process.argv[1])) {

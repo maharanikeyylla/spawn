@@ -63,6 +63,30 @@ describe("plan output", () => {
   it("rejects text that is not one JSON object", () => {
     expect(() => coordinatorPlanOutput("Here is the plan: {}", research())).toThrow();
   });
+    it("rejects blank-rendering-only plan text and keeps visible text", () => {
+          const blank = "\u2800";
+          expect(() => coordinatorPlanOutput(JSON.stringify({ ...plan, summary: blank }), research())).toThrow();
+          expect(() =>
+                  coordinatorPlanOutput(
+                            JSON.stringify({ ...plan, specialists: [{ ...plan.specialists[0], name: blank }, plan.specialists[1]] }),
+                            research(),
+                          ),
+                     ).toThrow();
+          expect(() =>
+                  coordinatorPlanOutput(
+                            JSON.stringify({ ...plan, specialists: [{ ...plan.specialists[0], instructions: blank }, plan.specialists[1]] }),
+                            research(),
+                          ),
+                     ).toThrow();
+          expect(() =>
+                  coordinatorPlanOutput(
+                            JSON.stringify({ ...plan, steps: [{ ...plan.steps[0], brief: blank }, plan.steps[1]] }),
+                            research(),
+                          ),
+                     ).toThrow();
+          const visible = { ...plan, summary: "Launch \u2800flow" };
+          expect(coordinatorPlanOutput(JSON.stringify(visible), research())).toEqual(visible);
+    });
 });
 
 describe("work decision", () => {
@@ -129,6 +153,12 @@ describe("review output", () => {
     expect(() => coordinatorStructuredOutput(JSON.stringify({ ...review, candidate_hash: "sha256:" + "b".repeat(64) }),
       { kind: "coordinator_review_json_v1", candidate_hash: candidate })).toThrow();
   });
+    it("rejects blank-rendering-only review evidence", () => {
+          const review = { decision: "approve", candidate_hash: candidate, evidence: "\u2800" };
+          expect(() =>
+                  coordinatorStructuredOutput(JSON.stringify(review), { kind: "coordinator_review_json_v1", candidate_hash: candidate }),
+                     ).toThrow();
+    });
 });
 
 describe("prompts", () => {
@@ -214,9 +244,31 @@ describe("plan structural references", () => {
     const dupDeps = { ...validThreeStep, steps: validThreeStep.steps.map((step) => step.step_id === "write" ? { ...step, depends_on: ["find", "find"] } : step) };
     expect(() => coordinatorPlanOutput(JSON.stringify(dupDeps), threeStep())).toThrow();
   });
+  it("rejects a synthesis that does not directly depend on every research step", () => {
+    const subset = { ...validThreeStep, steps: validThreeStep.steps.map((step) => step.step_id === "write" ? { ...step, depends_on: ["find2"] } : step) };
+    expect(() => coordinatorPlanOutput(JSON.stringify(subset), threeStep())).toThrow(/INVALID_MODEL_OUTPUT/);
+    const detached = { ...validThreeStep, steps: validThreeStep.steps.map((step) => step.step_id === "write" ? { ...step, depends_on: [] } : step) };
+    expect(() => coordinatorPlanOutput(JSON.stringify(detached), threeStep())).toThrow(/INVALID_MODEL_OUTPUT/);
+    const twice = { ...validThreeStep, steps: [validThreeStep.steps[0], validThreeStep.steps[2], { step_id: "write2", brief: "Synthesize again.", specialist_key: "s", depends_on: ["find"] }] };
+    expect(() => coordinatorPlanOutput(JSON.stringify(twice), threeStep())).toThrow(/INVALID_MODEL_OUTPUT/);
+    const noResearch = { summary: "Synthesize without research.", specialists: [validThreeStep.specialists[1]], steps: [{ step_id: "write", brief: "Synthesize.", specialist_key: "s", depends_on: [] }] };
+    expect(() => coordinatorPlanOutput(JSON.stringify(noResearch), threeStep())).toThrow(/INVALID_MODEL_OUTPUT/);
+  });
+  it("rejects a research plan with no synthesis step at a multi-step budget", () => {
+    // The prompts fund one researcher plus one synthesizer whenever the
+    // budget affords the pair, so a researcher-only plan at max_steps >= 2
+    // executes without ever producing the cited synthesis. Only the
+    // one-step budget admits a lone researcher (it does both jobs).
+    const noSynthesis = { ...validThreeStep, specialists: [validThreeStep.specialists[0]], steps: validThreeStep.steps.filter((step) => step.step_id !== "write") };
+    expect(() => coordinatorPlanOutput(JSON.stringify(noSynthesis), threeStep())).toThrow(/INVALID_MODEL_OUTPUT/);
+    const loneResearcher = { ...noSynthesis, steps: [validThreeStep.steps[0]] };
+    expect(() => coordinatorPlanOutput(JSON.stringify(loneResearcher), threeStep())).toThrow(/INVALID_MODEL_OUTPUT/);
+  });
   it("rejects the same malformed plan through the work-decision path", () => {
     const contract = coordinatorWorkDecisionContract("research", "700", "100");
     const assessment = { required_capabilities: ["research.cited_findings"], unmet_requirements: [], requires_additional_authority: false, rationale: "Supplied sources suffice." };
+    const noSynthesis = { ...validThreeStep, specialists: [validThreeStep.specialists[0]], steps: validThreeStep.steps.filter((step) => step.step_id !== "write") };
+    expect(() => coordinatorWorkDecisionOutput(JSON.stringify({ assessment, plan: noSynthesis }), contract)).toThrow();
     const dangling = { ...validThreeStep, steps: validThreeStep.steps.map((step) => step.step_id === "write" ? { ...step, depends_on: ["find", "ghost"] } : step) };
     expect(() => coordinatorWorkDecisionOutput(JSON.stringify({ assessment, plan: dangling }), contract)).toThrow();
     expect(coordinatorWorkDecisionOutput(JSON.stringify({ assessment, plan: validThreeStep }), contract).plan).toEqual(validThreeStep);

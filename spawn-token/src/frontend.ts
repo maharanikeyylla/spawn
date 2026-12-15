@@ -92,8 +92,36 @@ export function createFrontendWalletBridge(options:FrontendWalletOptions):Fronte
         attempts.delete(envelope.intent_id);
         throw error;
       }
-      requireCondition(await confirmReview.call(options,structuredClone(launch.review))===true,'EXPLICIT_USER_APPROVAL_REQUIRED');
-      const mint_signer=await resolveMintSigner.call(options,structuredClone(launch));
+      let approved:boolean;
+      try {
+        approved=await confirmReview.call(options,structuredClone(launch.review));
+      } catch (error) {
+        // A rejected review callback is an infrastructure failure before any
+        // signing, like signer resolution below: nothing was approved, signed
+        // or submitted, so it must not use up the intent. Resolving false is
+        // the decline verdict and still fences the intent, as before.
+        attempts.delete(envelope.intent_id);
+        throw error;
+      }
+      requireCondition(approved===true,'EXPLICIT_USER_APPROVAL_REQUIRED');
+      let mint_signer:ClientMintSigner;
+      try {
+        mint_signer=await resolveMintSigner.call(options,structuredClone(launch));
+        // A resolved signer for the wrong key (or without partialSign) is
+        // refused by the wallet bridge before its fence, signing nothing,
+        // so it is the same pre-signing infrastructure failure as a
+        // resolution that throws: check the shape here, inside the
+        // release-on-throw block, instead of spending the intent on it.
+        requireCondition(isRecord(mint_signer) && mint_signer.public_key===launch.mint_address && typeof mint_signer.partialSign==='function','CLIENT_MINT_SIGNER_MISMATCH');
+      } catch (error) {
+        // Signer resolution is infrastructure before any signing: a
+        // transient failure (for example the ephemeral signer store being
+        // unavailable) signed and submitted nothing, so it must not use up
+        // the intent. A declined review above still does, and the retry
+        // shows the review again for a fresh explicit approval.
+        attempts.delete(envelope.intent_id);
+        throw error;
+      }
       const result=await bridge.executeReviewedLaunch({launch,approval:{intent_id:launch.intent_id,message_hash:launch.message_hash,user_approved:true},mint_signer,
         recordSigned:submission=>recordSigned.call(options,launch.intent_id,{transaction_signature:submission.signature,message_hash:submission.message_hash}),submitSigned:submission=>submitSigned.call(options,submission)});
       return {transaction_signature:result.submission.signature,outcome:result.status};

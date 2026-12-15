@@ -36,7 +36,7 @@ describe("Monid external-tool port (M01)", () => {
       externalToolPort.parse(port({ version: "spawn.monid-external-tool-port.v2" })),
     ).toThrow();
     expect(() => externalToolPort.parse(port({ request_digest: "not-a-digest" }))).toThrow();
-    expect(() => externalToolPort.parse(port({ supported_versions: [] }))).toThrow();
+    expect(() => externalToolPort.parse(port({ supported_versions: [] }))).toThrow(); expect(isExternalToolPort(port())).toBe(true); expect(isExternalToolPort(port({ requested_version: "spawn.monid-external-tool-port.v2" }))).toBe(false); expect(isExternalToolPort(port({ supported_versions: ["other.v9"] }))).toBe(false); expect(isExternalToolPort(port({ supported_versions: [monidExternalToolPortVersion, monidExternalToolPortVersion] }))).toBe(false);
   });
 
   it("negotiates only a version both sides support", () => {
@@ -125,4 +125,16 @@ describe("Monid external-tool port (M01)", () => {
       ).success,
     ).toBe(false);
   });
+});
+
+describe("native work requirement analysis", () => {
+    it("rejects blank-rendering-only unmet requirements and rationale", () => {
+          const blank = "\u2800";
+          const base = { required_capabilities: [], requires_additional_authority: true };
+          expect(() => nativeWorkRequirementAnalysis.parse({ ...base, unmet_requirements: [blank], rationale: "Supplied sources suffice." })).toThrow();
+          expect(() => nativeWorkRequirementAnalysis.parse({ ...base, unmet_requirements: [], rationale: blank })).toThrow();
+          expect(
+                  nativeWorkRequirementAnalysis.parse({ ...base, unmet_requirements: ["Needs web browsing"], rationale: "Launch \u2800flow needs browsing." }),
+                ).toMatchObject({ rationale: "Launch \u2800flow needs browsing." });
+    });
 });

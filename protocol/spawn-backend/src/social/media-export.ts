@@ -243,6 +243,7 @@ function jpeg(bytes: Uint8Array): Measurement {
   let width = 0;
   let height = 0;
   let markers = 0;
+  let restartInterval = 0;
   let jfif = false;
   let iccCount = 0;
   const iccChunks = new Set<number>();
@@ -385,6 +386,7 @@ function jpeg(bytes: Uint8Array): Measurement {
     if (marker === 0xdd) {
       // A DRI segment carries exactly one 2-byte restart interval.
       requireValue(length === 4);
+      restartInterval = view.getUint16(payload);
     }
     if (marker === 0xe0 && length >= 7) {
       // An APP0 segment that claims JFIF or its JFXX extension must
@@ -514,6 +516,7 @@ function jpeg(bytes: Uint8Array): Measurement {
       }
       scans++;
       let entropy = 0;
+      let expectedRestart = 0;
       // Stuffed bytes and restart markers belong to the scan. Every other marker
       // resumes the bounded segment parser, including later progressive scans.
       while (offset < bytes.length) {
@@ -525,7 +528,18 @@ function jpeg(bytes: Uint8Array): Measurement {
         let next = offset + 1;
         while (next < bytes.length && bytes[next] === 0xff) next++;
         requireValue(next < bytes.length);
-        if (bytes[next] === 0 || (bytes[next] >= 0xd0 && bytes[next] <= 0xd7)) {
+        if (bytes[next] === 0) {
+          entropy++;
+          offset = next + 1;
+        } else if (bytes[next] >= 0xd0 && bytes[next] <= 0xd7) {
+          // Restart markers exist only under a DRI restart interval, and
+          // cycle RST0 to RST7 within each scan (ITU-T T.81 Annex B.2.1):
+          // a marker with no interval, or out of sequence, is not a scan
+          // a decoder can resynchronise from the way the interval promises.
+          requireValue(
+            restartInterval > 0 && bytes[next] === 0xd0 + expectedRestart,
+          );
+          expectedRestart = (expectedRestart + 1) % 8;
           entropy++;
           offset = next + 1;
         } else break;
@@ -642,6 +656,8 @@ function png(bytes: Uint8Array): Measurement {
                   length >= 1 &&
                   length <= paletteEntries),
         );
+        // PNG3 section 11.3.1.1 requires decoders to mask unused high
+        // sample bits. They do not make the image structurally invalid.
         transparency = true;
       } else if (
         ["gAMA", "cHRM", "sRGB", "iCCP", "sBIT", "bKGD", "hIST", "pHYs", "tIME"].includes(type)
@@ -655,10 +671,21 @@ function png(bytes: Uint8Array): Measurement {
         requireValue(!singletons.has(type));
         singletons.add(type);
         if (type === "tIME") {
+          // A real calendar date, not just field ranges: the day must
+          // exist in that month of that year, so February 31 and
+          // April 31 are refused and February 29 only passes in a
+          // leap year (the mods preview checker applies the same rule).
+          const year = (bytes[start] << 8) | bytes[start + 1];
+          const leapYear =
+            year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+          const daysInMonth =
+            [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][
+              bytes[start + 2] - 1
+            ] ?? 0;
           requireValue(
             length === 7 &&
               bytes[start + 2] >= 1 && bytes[start + 2] <= 12 &&
-              bytes[start + 3] >= 1 && bytes[start + 3] <= 31 &&
+              bytes[start + 3] >= 1 && bytes[start + 3] <= daysInMonth &&
               bytes[start + 4] <= 23 &&
               bytes[start + 5] <= 59 &&
               bytes[start + 6] <= 60,
@@ -671,6 +698,7 @@ function png(bytes: Uint8Array): Measurement {
             requireValue(length === 1 && bytes[start] < paletteEntries);
           } else {
             requireValue(length === (color === 0 || color === 4 ? 2 : 6));
+            // PNG3 section 11.3.4.1 likewise ignores unused high sample bits.
           }
         } else if (type === "pHYs") {
           requireValue(
@@ -683,14 +711,22 @@ function png(bytes: Uint8Array): Measurement {
           else if (type === "sRGB")
             requireValue(length === 1 && bytes[start] <= 3);
           else if (type === "iCCP") {
-            // Profile name (1-79 Latin-1 bytes, no leading/trailing space),
-            // a null separator, compression method 0, then the profile.
+            // Profile name (1-79 printable Latin-1 bytes, no leading,
+            // trailing or consecutive spaces -- the PNG keyword rule the
+            // text chunks below and mods/check.mjs already enforce), a
+            // null separator, compression method 0, then the profile.
             const separator = bytes.indexOf(0, start);
+            const name = bytes.subarray(start, separator);
             requireValue(
               separator > start &&
                 separator - start <= 79 &&
                 separator + 2 < end &&
-                bytes[separator + 1] === 0,
+                bytes[separator + 1] === 0 &&
+                name.every(
+                  (byte, i) =>
+                    ((byte >= 32 && byte <= 126) || byte >= 161) &&
+                    !(byte === 32 && (i === 0 || i === name.length - 1 || name[i - 1] === 32)),
+                ),
             );
           } else {
             // sBIT: one significant-bits byte per channel, 1..bit depth
@@ -910,8 +946,13 @@ function webp(bytes: Uint8Array): Measurement {
       // order: the colour profile and the alpha bitstream belong before
       // the frame chunk. Metadata (EXIF/XMP) may sit on either side of
       // it (RFC 9649 section 2.7). Each may appear at most once.
+      // A zero-length chunk satisfies its VP8X flag below while carrying
+      // nothing to decode: an empty ALPH has not even its one-byte alpha
+      // header, an empty ICCP is not a profile, and empty EXIF/XMP chunks
+      // hold no metadata packet. The flag must name data that is present.
       requireValue(
-        ((type !== "ICCP" && type !== "ALPH") || !frame) &&
+        length > 0 &&
+          ((type !== "ICCP" && type !== "ALPH") || !frame) &&
           !extended.has(type),
       );
       extended.add(type);
@@ -1296,6 +1337,7 @@ class Mp4Inspection {
     requireValue(tracks.length > 0 && tracks.length <= 16);
     let video: { width: number; height: number } | undefined;
     let longestTrack = 0;
+    const trackIds = new Set<number>();
     for (const track of tracks) {
       const children = this.boxes(track.data, track.end);
       const edits = children.filter((box) => box.type === "edts");
@@ -1307,6 +1349,11 @@ class Mp4Inspection {
       const tkhd = this.one(children, "tkhd");
       const version = this.full(tkhd, 4, [0, 1]);
       this.full(tkhd, version ? 96 : 84, [version]);
+      // track_ID (ISO/IEC 14496-12) names the track for every reference
+      // to it, so it is never zero and never shared by two tracks.
+      const trackId = this.u32(tkhd.data + (version ? 20 : 12));
+      requireValue(trackId > 0 && !trackIds.has(trackId));
+      trackIds.add(trackId);
       const trackTicks = version
         ? this.u64(tkhd.data + 28)
         : this.u32(tkhd.data + 20);
@@ -1748,14 +1795,23 @@ export class ImmutableMediaExporter {
       url: receipt.url,
     };
   }
+  private readClock(): number | null {
+    if (typeof this.now !== "function") return null;
+    try {
+      const now = this.now();
+      return validClock(now) ? now : null;
+    } catch {
+      return null;
+    }
+  }
   private clock(): number {
-    const now = this.now();
-    requireValue(validClock(now), "SOCIAL_CLOCK_INVALID", 500);
+    const now = this.readClock();
+    requireValue(now !== null, "SOCIAL_CLOCK_INVALID", 500);
     return now;
   }
   private validObject(object: R2Object): boolean {
-    const now = this.now();
-    if (!validClock(now)) return false;
+    const now = this.readClock();
+    if (now === null) return false;
     const meta = object.customMetadata;
     if (!meta || meta.schema !== SCHEMA) return false;
     const expires = Number(meta.expires_at_ms);
@@ -1794,7 +1850,7 @@ export class ImmutableMediaExporter {
       return new Response(null, { status: 405, headers });
     }
     // A lease's expiry cannot be judged without a valid clock.
-    if (!validClock(this.now())) return unavailable();
+    if (this.readClock() === null) return unavailable();
     const key =
       STORAGE_PREFIX + (await digest(new TextEncoder().encode(match[1])));
     let head: R2Object | null;
@@ -1806,10 +1862,37 @@ export class ImmutableMediaExporter {
     if (!head || !this.validObject(head)) return missing();
     headers.set("Content-Type", head.httpMetadata!.contentType!);
     headers.set("Accept-Ranges", "bytes");
+    // RFC 9110 sections 13.1.1-13.1.2 and 13.2.2: If-Match and
+    // If-None-Match MUST be evaluated before the method, ahead of Range.
+    // This route issues no ETag, so a specific entity-tag can never
+    // match, while "*" matches this existing snapshot: an If-Match tag
+    // list without "*" is a failed precondition, and If-None-Match: *
+    // on GET/HEAD means the client's copy is current. A specific
+    // If-None-Match tag never matches, so the snapshot is served.
+    // The wildcard is the entire field value (sections 13.1.1-13.1.2),
+    // never a list element: section 8.8.3 permits commas and asterisks
+    // inside a quoted opaque tag, so splitting on commas would read
+    // the specific tag "x,*,y" as a wildcard. Compare the whole field
+    // after HTTP whitespace handling; a present non-wildcard If-Match
+    // (including an empty one) stays distinct from an absent field.
+    const isWildcard = (field: string) =>
+      request.headers.get(field)?.replace(/^[ \t]+|[ \t]+$/g, "") === "*";
+    const ifMatch = request.headers.get("If-Match");
+    if (ifMatch !== null && !isWildcard("If-Match"))
+      return new Response(null, { status: 412, headers });
+    if (isWildcard("If-None-Match"))
+      return new Response(null, { status: 304, headers });
     // RFC 9110 section 14.2: range handling is defined only for GET; a server
     // MUST ignore Range on other methods, so HEAD describes the whole snapshot.
+    // Section 13.1.5 likewise requires ignoring Range when the If-Range
+    // validator does not match the current representation, so a resuming
+    // client never splices a slice of one representation onto another. This
+    // route issues no ETag or Last-Modified validator, so no If-Range value
+    // can match and any such field leaves Range ignored.
     const rangeHeader =
-      request.method === "GET" ? request.headers.get("Range") : null;
+      request.method === "GET" && request.headers.get("If-Range") === null
+        ? request.headers.get("Range")
+        : null;
     const range =
       rangeHeader === null ? undefined : selectedRange(rangeHeader, head.size);
     if (range === null) {

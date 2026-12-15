@@ -1,4 +1,5 @@
 'use agent';
+import { nativeAdmissionRecoveryExtension } from '../admission-recovery-cloudflare.ts';
 import * as v from 'valibot';
 import { defineSubagent, useInitialData, useModel, useSubagent, useTool } from '@flue/runtime';
 import { MODEL_ID, PROVIDER_ID, SUMMARY_MODEL_ID, TOOL_VERSION, canonicalJson, requireCondition, sha256, summaryResultSchema, toolResultSchema, workPreferenceSchema } from '../contracts.ts';
@@ -44,7 +45,15 @@ export function Backroom() {
         requireCondition(typeof native.executePreferenceTool === 'function', 'NATIVE_PREFERENCE_AUTHORITY_REQUIRED');
         return { output: validate(await native.executePreferenceTool(request, binding.work_preference)) };
       }
-      const output = validate(await step.do('read-original-v1', async () => validate(await nativeAuthority().executeTool(request))));
+      // Flue keys a step memo by tool call id and step name only. A later turn may declare an
+      // id again (wire.ts consumes an id at its first result), so the name also binds the
+      // evidence_ref, as native_summarize_v1 binds its text: a reused id naming different
+      // evidence must reach the authority instead of replaying the first read, whose
+      // evidence_ref then fails validation above as NATIVE_TOOL_RESULT_MISMATCH.
+      const output = validate(await step.do(
+        `read-original-v1:${(await sha256(canonicalJson(input.evidence_ref))).slice(7)}`,
+        async () => validate(await nativeAuthority().executeTool(request)),
+      ));
       return { output };
     },
   });
@@ -84,3 +93,5 @@ export function Backroom() {
 Backroom.agentName = 'spawn-backroom-v1';
 Backroom.initialData = initialData;
 Backroom.durability = { maxAttempts: 3, timeoutMs: 60_000 };
+
+export const cloudflare = nativeAdmissionRecoveryExtension('spawn-backroom-v1');

@@ -1,11 +1,21 @@
 import { z } from "zod";
+import { hasVisibleText } from "./visibleText";
 import { roomMods } from "./modRefSchemas";
 import { task } from "./schemas";
 import { retainedMemeLookCatalogue } from "./memeLookSchemas";
+import { discoveryWorkspace } from "./discoveryWorkspace";
+import { roomPrivacySchema } from "./roomPrivacy";
+import { backroomManifestSchema } from "../../spawn-backend/src/core/platform-room-seed-manifest";
 const s = z.string(),
   id = s.min(1),
   n = z.number().int().nonnegative(),
   pos = z.number().int().positive();
+// Blank-rendering text (Default_Ignorable, U+2800, Hangul fillers,
+// White_Space, Cc, annotation U+FFF9..U+FFFB and Egyptian format
+// U+13430..U+1343F) displays as nothing, so it cannot name a file or
+// say why something is blocked. Validation only; stored values are
+// unchanged. Shared by the code_review finding rule and the reason
+// checks below (hasVisibleReasonText).
 export const kind = z.enum([
   "coding",
   "art",
@@ -25,11 +35,36 @@ export const role = z.object({
     "director",
     "editor",
     "presenter",
+    "specialist",
   ]),
   agent_id: id,
   agent_version: pos,
   assigned_at: s,
 });
+// Duplicate key for research questions and shot ids, mirroring
+// duplicateTextKey in backrooms/check.mjs: trimming, NFKC folding of
+// compatibility respellings and internal-whitespace collapsing, with
+// case distinct. The fold is narrowed so different quantities stay
+// different entries: a vulgar fraction directly after a digit is a
+// mixed number (1\u00BD is one and a half, not 11/2), so the
+// whole-number boundary NFKC would erase is marked first, and a
+// superscript or subscript is not its baseline character (x\u00B2 is
+// not x\u2082 or x2), so its position is marked too. The private-use
+// marks are stripped from the input first so literal text cannot
+// forge them. A standalone fraction still folds to 1/2.
+const duplicateTextKey = (value: string) =>
+  value
+    .trim()
+    .replace(/[\ue000-\ue002]/gu, "")
+    .replace(/[\ufeff\u034f]/gu, "")
+    .replace(/([\p{Nd}\u24ea\u2460-\u2473\u3251-\u325f\u32b1-\u32bf\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u2080-\u2089](?:\ufe0e|\ufe0f)?\u20e3?)(?=[\u00bc-\u00be\u2150-\u215e\u2189])/gu, "$1\ue000")
+    .replace(/[\u00b9\u00b2\u00b3\u02b0-\u02b8\u02e0-\u02e4\u1d2c-\u1d61\u1d9b-\u1dbf\u2070\u2071\u2074-\u207f]/gu, "\ue001$&")
+    .replace(/[\u1d62-\u1d6a\u2080-\u208e\u2090-\u209c]/gu, "\ue002$&")
+    .normalize("NFKC")
+    .replace(/[\u2044\u2215]/gu, "/")
+    .replace(/[\ufe0e\ufe0f\u20e3\ufeff\u034f]/gu, "")
+    .replace(/\s+/gu, " ");
+
 export const config = z.discriminatedUnion("kind", [
   z
     .object({
@@ -71,20 +106,18 @@ export const config = z.discriminatedUnion("kind", [
       )
       // No .min()/.max() here: this is the shared room-read parser, and
       // CONTRIBUTING.md keeps empty video drafts valid and leaves retained
-      // over-limit rooms to the server's compatibility rules (#19). The
+      // over-limit rooms to the server's compatibility rules. The
       // 32-shot cap applies to new writes (spawn_create_room /
       // spawn_configure_room) and to backrooms/check.mjs templates.
       .superRefine((shots, ctx) => {
         const seen = new Set<string>();
         for (let i = 0; i < shots.length; i++) {
-          // Ids compare after trimming, NFC normalization and internal-
-          // whitespace collapsing, like backrooms/check.mjs (#1572):
-          // "intro" and " intro " (or composed / decomposed spellings, or
-          // "my shot" and "my  shot") are one id.
-          const shotId = shots[i]!.shot_id
-            .trim()
-            .normalize("NFC")
-            .replace(/\s+/gu, " ");
+          // Ids compare after trimming, NFKC normalization and internal-
+          // whitespace collapsing, like backrooms/check.mjs:
+          // "intro" and " intro " (or composed / decomposed spellings, a
+          // fullwidth or circled respelling, or "my shot" and "my  shot")
+          // are one id; case stays distinct.
+          const shotId = duplicateTextKey(shots[i]!.shot_id);
           if (seen.has(shotId)) {
             ctx.addIssue({
               code: "custom",
@@ -115,17 +148,18 @@ export const config = z.discriminatedUnion("kind", [
       )
       // No .min()/.max() here either: empty research drafts stay valid
       // and retained rooms with more than 16 questions must still decode
-      // (CONTRIBUTING.md, #19). New writes and backrooms/check.mjs
+      // (CONTRIBUTING.md). New writes and backrooms/check.mjs
       // templates keep the 1-16 bound.
       .superRefine((questions, ctx) => {
-        // Questions compare after NFC normalization and internal-
-        // whitespace collapsing, like shot ids: composed/decomposed
-        // spellings of the same question are one question, and so is the
-        // same question asked with a double space or a tab.
-        // backrooms/check.mjs rejects both duplicates in templates too.
+        // Questions compare after trimming, NFKC normalization and
+        // internal-whitespace collapsing, like shot ids: composed/
+        // decomposed or compatibility spellings of the same question are
+        // one question, and so is the same question asked with a double
+        // space, a tab, or edge padding. backrooms/check.mjs rejects
+        // both duplicates in templates too.
         const seen = new Set<string>();
         for (let i = 0; i < questions.length; i++) {
-          const key = questions[i]!.normalize("NFC").replace(/\s+/gu, " ");
+          const key = duplicateTextKey(questions[i]!);
           if (seen.has(key)) {
             ctx.addIssue({
               code: "custom",
@@ -145,6 +179,14 @@ export const config = z.discriminatedUnion("kind", [
     feed_mode: z.literal("text"),
   }),
 ]);
+// Reuse the research branch's length, byte and duplicate-key rules. Only
+// new writes add visibility; retained rooms keep the original reader grammar.
+export const researchConfigForWrite = config.options[4].superRefine((value, ctx) => {
+  value.questions.forEach((question, index) => {
+    if (!hasVisibleText(question)) ctx.addIssue({ code: "custom",
+      path: ["questions", index], message: "Question must contain visible text" });
+  });
+});
 export const context = z.object({
   context_id: id,
   kind: z.enum(["note", "source_file", "reference"]),
@@ -175,12 +217,26 @@ export const content = z.discriminatedUnion("type", [
     summary: s,
     verdict,
     findings: z.array(
-      z.object({
-        severity: z.enum(["info", "warning", "error"]),
-        file: s.nullable(),
-        line: pos.nullable(),
-        message: s,
-      }),
+      z
+        .object({
+          severity: z.enum(["info", "warning", "error"]),
+          file: s.nullable(),
+          line: pos.nullable(),
+          message: s,
+        })
+        // A line number names a place in a file: without the file (or
+        // with a blank-rendering one such as "\u200b" or "\uFFF9",
+        // which trim() alone lets through) the finding points at line
+        // N of nothing, so a reader cannot locate what it flags.
+        .refine(
+          (finding) =>
+            finding.line === null ||
+            (finding.file !== null && hasVisibleText(finding.file)),
+          {
+            path: ["line"],
+            message: "code_review finding line requires a file",
+          },
+        ),
     ),
   }),
   z
@@ -237,10 +293,10 @@ export const artifact = z.object({
       "model_generated",
       "workflow_derived",
     ]),
-    task_id: s.nullable(),
-    run_id: s.nullable(),
-    workflow_id: s.nullable(),
-    agent_id: s.nullable(),
+    task_id: id.nullable(),
+    run_id: id.nullable(),
+    workflow_id: id.nullable(),
+    agent_id: id.nullable(),
     agent_version: pos.nullable(),
     context_ids: z.array(id),
     input_artifact_ids: z.array(id),
@@ -274,6 +330,32 @@ export const artifact = z.object({
       code: "custom",
       path: ["provenance", "agent_version"],
       message: "Artifact provenance agent_version requires agent_id",
+    });
+  }
+  // Task runs name their task; generated image/video runs legitimately
+  // have no task (native media materialization). Provenance naming a run
+  // without its task attributes the artifact to an attempt of
+  // nothing (the same rule workflow steps follow for run_id).
+  if (
+    value.provenance.run_id !== null &&
+    ((value.provenance.task_id === null && value.kind !== "image" && value.kind !== "video") ||
+      (value.provenance.task_id !== null && !hasVisibleText(value.provenance.task_id)))
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["provenance", "run_id"],
+      message: "Artifact provenance run_id requires task_id",
+    });
+  }
+  // Symmetrically, a blank-rendering run_id names no run at all.
+  if (
+    value.provenance.run_id !== null &&
+    !hasVisibleText(value.provenance.run_id)
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["provenance", "run_id"],
+      message: "Artifact provenance run_id must contain visible text",
     });
   }
   const checkUniqueProvenanceIds = (
@@ -363,12 +445,8 @@ export const taskLink = z.object({
 // Same blank-rendering rule characterMediaSchemas applies to unavailable
 // reasons: trim() alone lets U+2800 / Hangul fillers / zero-widths through,
 // so a reason made only of them reads as "a reason was given" while
-// displaying as nothing. Named distinctly from the tokenText helper in the
-// open PR #1534 so this patch applies whether or not that PR lands first.
-const REASON_BLANK_RENDERING =
-  /[\p{Default_Ignorable_Code_Point}\u2800\u115f\u1160\u3164\uffa0\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
-const hasVisibleReasonText = (value: string) =>
-  value.replace(REASON_BLANK_RENDERING, "").trim().length > 0;
+// displaying as nothing. Keep this alias distinct from token text helpers.
+const hasVisibleReasonText = hasVisibleText;
 export const capability = z.object({
   name: z.enum([
     "room.context",
@@ -404,8 +482,64 @@ export const capability = z.object({
   path: ["execution_mode"],
   message: "Available capability must not have a disabled execution mode",
 });
+// These are retained, inert definitions. Parsing preserves their bytes and
+// shape; current ownership, dependency digests and execution authority are
+// still checked by the room operations before use.
+const backroom = backroomManifestSchema.shape;
+const nativeRole = role.shape.role.exclude(["specialist"]);
+const discoveryDefinition = z.strictObject({
+  id, name: id, district: id, topic: id, capability: id,
+  tags: z.array(s), brief: s, method: id, workspaceKind: kind,
+  nativeCapabilities: z.array(capability.shape.name), requirements: s,
+  residents: z.array(z.strictObject({
+    id, name: id, kind: z.enum(["agent", "human"]), instruction: id,
+    nativeRole: nativeRole.optional(),
+  })),
+  workflow: z.array(z.strictObject({
+    id, roleId: id, action: id,
+    manualEvidence: z.enum(["record", "image", "video"]).optional(),
+    inputStepIds: z.array(id).optional(),
+  })),
+  output: id, acceptance: id,
+  exchanges: z.array(z.strictObject({ target: id, description: id })),
+});
+const platformDefinition = z.strictObject({
+  seed_id: id, template_version: pos, name: id, description: s,
+  mapping_status: z.literal("editable_proposed_default"), kind, purpose: id,
+  input_brief: id, config,
+  roles: z.array(z.strictObject({ role: nativeRole, instructions: id })),
+  contact_role: nativeRole, output_sections: z.array(id), deliverable_brief: id,
+  required_work_capabilities: z.array(capability.shape.name),
+  optional_work_capabilities: z.array(capability.shape.name),
+});
+const retainedDependencies = z.strictObject({
+  services: backroom.services,
+  custodian: backroom.custodian,
+  native_stages: backroom.native_stages,
+  declared_capabilities: backroom.declared_capabilities,
+  definition_sha256: backroom.definition_sha256,
+  definition: z.union([discoveryDefinition, platformDefinition, z.null()]),
+});
+const retainedSkill = backroom.skills.element.extend({
+  service_id: backroom.skills.element.shape.service_id.optional(),
+  dependency_digests: z.array(backroom.manifest_sha256),
+  instructions: s.min(1).max(4096).regex(/\S/).optional(),
+});
 export const room = z
   .object({
+    owner_id: id.optional(),
+    campus_id: backroom.campus_id.optional(),
+    cloned_from_room_id: backroom.room_id.optional(),
+    cloned_from_manifest_sha256: backroom.manifest_sha256.optional(),
+    skill_dependencies: retainedDependencies.optional(),
+    skills: z.array(retainedSkill).max(64).optional(),
+    stage_instructions: z.record(backroom.skills.element.shape.skill_id,
+      s.min(1).max(4096).regex(/\S/)).refine((value) => Object.keys(value).length <= 64).optional(),
+    local_capability_tags: z.array(backroom.skills.element.shape.skill_id).max(64).optional(),
+    skills_manifest_sha256: backroom.manifest_sha256.optional(),
+    discovery: discoveryWorkspace.optional(),
+    privacy: roomPrivacySchema.optional(),
+    workspace_access_policy: z.literal("owner_only").optional(),
     room_id: id,
     project_id: id,
     revision: pos,
@@ -722,8 +856,7 @@ export const workflow = z.object({
     }
     if (
       step.state === "failed" &&
-      (step.error_code === null ||
-        !/[^\p{Default_Ignorable_Code_Point}\u2800\p{White_Space}]/u.test(step.error_code))
+      (step.error_code === null || !hasVisibleReasonText(step.error_code))
     ) {
       ctx.addIssue({
         code: "custom",
@@ -736,6 +869,19 @@ export const workflow = z.object({
         code: "custom",
         path: ["steps", i, "error_code"],
         message: "succeeded workflow steps must not carry an error_code",
+      });
+    }
+    if (
+      (value.state === "succeeded" ||
+        value.state === "failed" ||
+        value.state === "cancelled") &&
+      (step.state === "running" || step.state === "awaiting_input")
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["steps", i, "state"],
+        message:
+          "terminal workflow steps must not still be running or awaiting input",
       });
     }
     // execution.max_budget_micro_usd is the consented ceiling for the

@@ -65,8 +65,14 @@ function exporter(): ImmutableMediaExporter {
   return new ImmutableMediaExporter({ reader, bucket, origin: ORIGIN, now: () => 1000 });
 }
 
-async function fetchMedia(range?: string) {
-  const headers = range === undefined ? undefined : { Range: range };
+async function fetchMedia(range?: string, ifRange?: string) {
+  const headers =
+    range === undefined && ifRange === undefined
+      ? undefined
+      : {
+          ...(range === undefined ? {} : { Range: range }),
+          ...(ifRange === undefined ? {} : { "If-Range": ifRange }),
+        };
   const response = await exporter().serve(
     new Request(`${ORIGIN}/_social/media/${TOKEN}`, { headers }),
   );
@@ -227,5 +233,135 @@ describe("leased social media serve: positions past the safe-integer range", () 
       status: 416,
       contentRange: "bytes */16",
     });
+  });
+});
+
+describe("leased social media serve: If-Range", () => {
+  // RFC 9110 section 13.1.5: a server MUST ignore the Range field when the
+  // If-Range validator does not match the current representation, so a client
+  // resuming a download never splices a slice of one representation onto
+  // another. This route issues no ETag or Last-Modified validator at all, so
+  // no If-Range value can match and the whole snapshot is served instead.
+  it("serves the full snapshot when If-Range carries an entity-tag", async () => {
+    expect(await fetchMedia("bytes=2-5", '"etag-1"')).toEqual(FULL);
+    expect(await fetchMedia("bytes=2-5", 'W/"etag-1"')).toEqual(FULL);
+    expect(await fetchMedia("bytes=-4", '"some-other-etag"')).toEqual(FULL);
+  });
+
+  it("serves the full snapshot when If-Range carries an HTTP-date", async () => {
+    expect(
+      await fetchMedia("bytes=2-5", "Thu, 01 Jan 1970 00:00:00 GMT"),
+    ).toEqual(FULL);
+  });
+
+  it("does not answer 416 to an unsatisfiable range guarded by If-Range", async () => {
+    expect(await fetchMedia("bytes=16-", '"etag-1"')).toEqual(FULL);
+  });
+
+  it("keeps the range answers when no If-Range field is sent", async () => {
+    expect(await fetchMedia("bytes=2-5")).toMatchObject({
+      status: 206,
+      contentRange: "bytes 2-5/16",
+    });
+    expect(await fetchMedia("bytes=16-")).toMatchObject({ status: 416 });
+  });
+});
+
+describe("leased social media serve: If-Match / If-None-Match", () => {
+  // RFC 9110 sections 13.1.1-13.1.2 and 13.2.2: a server MUST evaluate
+  // If-Match and If-None-Match before performing the method. This route
+  // issues no ETag, so a specific entity-tag can never match, while "*"
+  // matches the existing snapshot: If-Match with a tag is a failed
+  // precondition (412), and If-None-Match: * on GET/HEAD is 304.
+  async function fetchConditional(headers: Record<string, string>, method = "GET") {
+    const response = await exporter().serve(
+      new Request(`${ORIGIN}/_social/media/${TOKEN}`, { method, headers }),
+    );
+    return {
+      status: response.status,
+      // Read the actual body for every status so a 412/304 assertion
+      // proves the response was bodyless instead of assuming it.
+      body: [...new Uint8Array(await response.arrayBuffer())],
+    };
+  }
+
+  it("answers 412 when If-Match carries a specific entity-tag", async () => {
+    expect(await fetchConditional({ "If-Match": '"etag-1"' })).toEqual({ status: 412, body: [] });
+    expect(await fetchConditional({ "If-Match": 'W/"etag-1"' })).toEqual({ status: 412, body: [] });
+    expect(await fetchConditional({ "If-Match": '"a", "b"' })).toEqual({ status: 412, body: [] });
+  });
+
+  it("does not treat punctuation inside a quoted entity-tag as a wildcard", async () => {
+    // RFC 9110 section 8.8.3 permits commas and asterisks inside the
+    // quoted opaque tag, and sections 13.1.1-13.1.2 reserve "*" for
+    // the entire field value: '"x,*,y"' is one specific tag, which can
+    // never match this route, not a wildcard plus another tag.
+    expect(await fetchConditional({ "If-Match": '"x,*,y"' })).toEqual({ status: 412, body: [] });
+    expect(await fetchConditional({ "If-Match": 'W/"x,*,y"' })).toEqual({ status: 412, body: [] });
+    expect(await fetchConditional({ "If-None-Match": '"x,*,y"' })).toEqual({
+      status: 200,
+      body: [...BYTES],
+    });
+    expect(await fetchConditional({ "If-None-Match": 'W/"x,*,y"' })).toEqual({
+      status: 200,
+      body: [...BYTES],
+    });
+    // The wildcard itself still works with surrounding HTTP whitespace.
+    expect(await fetchConditional({ "If-Match": " * " })).toEqual({ status: 200, body: [...BYTES] });
+    expect(await fetchConditional({ "If-None-Match": " * " })).toEqual({ status: 304, body: [] });
+  });
+
+  it("serves normally when If-Match is *", async () => {
+    expect(await fetchConditional({ "If-Match": "*" })).toEqual({ status: 200, body: [...BYTES] });
+  });
+
+  it("answers 304 when If-None-Match is *", async () => {
+    expect(await fetchConditional({ "If-None-Match": "*" })).toEqual({ status: 304, body: [] });
+    expect(await fetchConditional({ "If-None-Match": "*" }, "HEAD")).toEqual({ status: 304, body: [] });
+  });
+
+  it("serves normally when If-None-Match carries a specific entity-tag", async () => {
+    expect(await fetchConditional({ "If-None-Match": '"etag-1"' })).toEqual({ status: 200, body: [...BYTES] });
+  });
+
+  it("answers 405, not 304, to If-None-Match: * on other methods", async () => {
+    // RFC 9110 section 13.1.2 would require 412 for If-None-Match: *
+    // outside GET/HEAD, but serve() only allows GET/HEAD at all: the
+    // method gate answers 405 before any precondition is evaluated,
+    // so the 304 branch is unreachable for other methods.
+    for (const method of ["POST", "PUT", "DELETE"]) {
+      const response = await exporter().serve(
+        new Request(`${ORIGIN}/_social/media/${TOKEN}`, {
+          method,
+          headers: { "If-None-Match": "*" },
+        }),
+      );
+      expect(response.status).toBe(405);
+      expect(response.headers.get("Allow")).toBe("GET, HEAD");
+    }
+  });
+
+  it("answers 412 to an empty If-Match and serves an empty If-None-Match", async () => {
+    // RFC 9110 section 13.1.1: If-Match is "*" / #entity-tag, and the
+    // # list rule admits an empty list; evaluation step 3 makes any
+    // value that is neither "*" nor a matching tag list false, with no
+    // ignore-invalid rule like the date preconditions have, so an
+    // empty If-Match is a failed precondition. Section 13.1.2 step 3
+    // is the mirror image: an empty If-None-Match is true, so the
+    // snapshot serves.
+    expect(await fetchConditional({ "If-Match": "" })).toEqual({ status: 412, body: [] });
+    expect(await fetchConditional({ "If-None-Match": "" })).toEqual({
+      status: 200,
+      body: [...BYTES],
+    });
+  });
+
+  it("evaluates If-Match before Range and If-None-Match", async () => {
+    expect(
+      await fetchConditional({ "If-Match": '"etag-1"', "If-None-Match": "*", Range: "bytes=2-5" }),
+    ).toEqual({ status: 412, body: [] });
+    expect(
+      await fetchConditional({ "If-None-Match": "*", Range: "bytes=2-5" }),
+    ).toEqual({ status: 304, body: [] });
   });
 });

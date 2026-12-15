@@ -96,6 +96,16 @@ type Row = z.infer<typeof rowSchema>;
 type Saved = { row: Row; pin: Pin; receipt: CircleBullNativeReceipt | null };
 const prefix = "BULL_CIRCLE_ORDER_CONSENT_";
 function check(ok: unknown, code = "ORIGINAL_REQUIRED"): asserts ok { assert(ok, prefix + code, 409); }
+function parseInput(raw: unknown): CircleBullQuotedApprovalInput {
+  const parsed = inputSchema.safeParse(raw);
+  check(parsed.success);
+  return parsed.data;
+}
+function parseEnrollment(raw: unknown): Enrollment {
+  const parsed = enrollmentSchema.safeParse(raw);
+  check(parsed.success, "NATIVE_BINDING_MISMATCH");
+  return parsed.data;
+}
 function operationKey(ownerId: string, projectId: string, input: CircleBullQuotedApprovalInput) {
   return hash({ schema: "spawn.bull-circle-order-consent-key.v1", ownerId, projectId, input });
 }
@@ -172,9 +182,21 @@ export class CircleHumanBullOrderConsent<Subject> {
       orderDigest: saved.pin.approval.order_digest, role: saved.pin.input.role, receipt: saved.receipt,
       spendingAuthorized: false as const };
   }
+  private nowMs(): number {
+    let now: unknown;
+    try {
+      check(typeof this.now === "function", "EXPIRED");
+      now = this.now();
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new DomainError(prefix + "EXPIRED", 409);
+    }
+    check(typeof now === "number" && Number.isSafeInteger(now) && now > 0, "EXPIRED");
+    return now;
+  }
   private unexpired(value: CircleBullNativeChallenge) {
     const t = value.approval.terms;
-    check(Math.floor(this.now() / 1000) < Math.min(t.expires_at_seconds, t.fee_quote?.expires_at_seconds ?? t.expires_at_seconds), "EXPIRED");
+    check(Math.floor(this.nowMs() / 1000) < Math.min(t.expires_at_seconds, t.fee_quote?.expires_at_seconds ?? t.expires_at_seconds), "EXPIRED");
   }
   /** Bound native reads/writes too. The once-claimed apply remains unknown on
    * timeout; a late authenticated receipt may still be recorded by its task. */
@@ -199,15 +221,15 @@ export class CircleHumanBullOrderConsent<Subject> {
     bound.assertCurrent();
     const current = await this.challenge(subject, input);
     bound.assertCurrent();
-    binding(current, input, enrollmentSchema.parse(bound.enrollment));
+    binding(current, input, parseEnrollment(bound.enrollment));
     check(hash(current) === hash(expected), "NATIVE_BINDING_MISMATCH");
   }
   private async live<T>(subject: Subject, raw: CircleBullQuotedApprovalInput,
     fn: (input: CircleBullQuotedApprovalInput, initial: CircleBullNativeChallenge, bound: Bound<Subject>) => Promise<T>) {
-    const input = inputSchema.parse(raw);
+    const input = parseInput(raw);
     const initial = await this.challenge(subject, input);
     return this.wallets.withVerifiedBoundSession(subject, async bound => {
-      binding(initial, input, enrollmentSchema.parse(bound.enrollment));
+      binding(initial, input, parseEnrollment(bound.enrollment));
       await this.current(subject, input, initial, bound);
       const result = await fn(input, initial, bound);
       await this.current(subject, input, initial, bound);
@@ -216,9 +238,9 @@ export class CircleHumanBullOrderConsent<Subject> {
   }
   private async historical<T>(subject: Subject, raw: CircleBullQuotedApprovalInput,
     fn: (saved: Saved | null, bound: Bound<Subject>) => Promise<T>) {
-    const input = inputSchema.parse(raw);
+    const input = parseInput(raw);
     return this.wallets.withVerifiedBoundSession(subject, async bound => {
-      const e = enrollmentSchema.parse(bound.enrollment);
+      const e = parseEnrollment(bound.enrollment);
       const saved = this.read(operationKey(e.ownerId, e.projectId, input));
       if (saved) this.match(saved, bound);
       const result = await fn(saved, bound);
@@ -246,7 +268,7 @@ export class CircleHumanBullOrderConsent<Subject> {
    * held: Circle's current REST schema does not establish a safe retry key. */
   create(subject: Subject, raw: CircleBullQuotedApprovalInput) {
     return this.live(subject, raw, async (input, initial, bound) => {
-      const e = enrollmentSchema.parse(bound.enrollment), key = operationKey(e.ownerId, e.projectId, input);
+      const e = parseEnrollment(bound.enrollment), key = operationKey(e.ownerId, e.projectId, input);
       const claimed = this.atomic(() => {
         bound.assertCurrent(); this.unexpired(initial);
         let saved = this.read(key);

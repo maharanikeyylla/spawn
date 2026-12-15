@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { hasVisibleLabel } from "./visibleText";
 
 export const memeProduct = z.enum([
   "meme_pack",
@@ -20,7 +21,6 @@ export type MemeProduct = z.infer<typeof memeProduct>;
 // U+11FF is NOT stripped: it is HANGUL JONGSEONG SSANGNIEUN, a real
 // trailing consonant that renders visibly in isolation (see the dd12m54
 // review on #1153).
-const BLANK_RENDERING = /[\p{Default_Ignorable_Code_Point}\u2800\p{White_Space}\p{Cc}\uFFF9-\uFFFB\u{13430}-\u{1343F}]/gu;
 const visibleText = (max: number) =>
   z
     .string()
@@ -28,15 +28,41 @@ const visibleText = (max: number) =>
     .min(1)
     .max(max)
     .refine(
-      (v) => v.replace(BLANK_RENDERING, "").trim().length > 0,
+      // Nonspacing/enclosing combining marks (Mn/Me) with no base
+      // character render as nothing of their own, are not
+      // Default_Ignorable, and survive trim(), so a name, prompt or alt
+      // of only lone marks (e.g. U+0301, U+20D0) passed the
+      // blank-rendering guard alone. Strip them from the validation copy
+      // only: marks on a visible base (cafe\u0301) still parse and are
+      // stored unchanged, and spacing marks (Mc) are not stripped.
+      hasVisibleLabel,
       "Must contain visible text",
     );
+
+// A look name and its sample alt are single-line display labels. The
+// blank-rendering check above only refuses a label made *only* of invisible
+// characters; embedded ones still parse, so a bidi override can make the
+// catalogue listing render in a different order than the stored text, a
+// control or line separator can fake a second line, and a lone surrogate
+// has no UTF-8 encoding to survive an encoding boundary. Refuse format and
+// control characters in labels, except U+200C/U+200D, which are ordinary
+// Persian/Arabic script shaping, not direction overrides. Same rule as the
+// knowledge-release label guard. The generation prompt keeps visibleText:
+// it is catalogue-hash input, not a display label.
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
+const FORBIDDEN_LABEL_CHARS = /(?![\u200C\u200D])[\p{Cf}\p{Cc}\u2028\u2029]/u;
+const labelText = (max: number) =>
+  visibleText(max).refine(
+    (v) => !LONE_SURROGATE.test(v) && !FORBIDDEN_LABEL_CHARS.test(v),
+    "Must not contain bidi, format or control characters",
+  );
 
 const lookId = z.string().regex(/^[a-z][a-z0-9_-]{1,47}$(?![\s\S])/);
 export const memeLook = z
   .object({
     look_id: lookId,
-    name: visibleText(32),
+    name: labelText(32),
     prompt: visibleText(600),
     products: z
       .array(memeProduct)
@@ -51,7 +77,7 @@ export const memeLook = z
           .regex(
             /^\/meme-looks\/[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)$(?![\s\S])/,
           ),
-        alt: visibleText(160),
+        alt: labelText(160),
         provenance: z.enum(["curated", "generated", "owner_provided"]),
       })
       .strict()
@@ -80,6 +106,21 @@ const memeLookCatalogueObject = z
 // and "Deep fried" cannot sit in one catalogue as three looks.
 const lookNameKey = (name: string): string =>
   name
+    // Narrow the fold so different quantities stay different entries:
+    // a vulgar fraction directly after a digit is a mixed number
+    // (1\u00BD is one and a half, not 11/2), so mark the whole-number
+    // boundary NFKC would erase, and a superscript or subscript is not
+    // its baseline character (x\u00B2 is not x\u2082 or x2), so mark
+    // its position. The private-use marks are stripped from the input
+    // first so literal text cannot forge them; a standalone fraction
+    // still folds to 1/2. The whole digit may itself be a spelling
+    // that folds to the plain digit (circled, keycap, enclosed,
+    // mathematical), so the boundary check covers those too.
+    .replace(/[\ue000-\ue002]/gu, "")
+    .replace(/[\ufeff\u034f]/gu, "")
+    .replace(/([\p{Nd}\u24ea\u2460-\u2473\u3251-\u325f\u32b1-\u32bf\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u2080-\u2089](?:\ufe0e|\ufe0f)?\u20e3?)(?=[\u00bc-\u00be\u2150-\u215e\u2189])/gu, "$1\ue000")
+    .replace(/[\u00b9\u00b2\u00b3\u02b0-\u02b8\u02e0-\u02e4\u1d2c-\u1d61\u1d9b-\u1dbf\u2070\u2071\u2074-\u207f]/gu, "\ue001$&")
+    .replace(/[\u1d62-\u1d6a\u2080-\u208e\u2090-\u209c]/gu, "\ue002$&")
     .normalize("NFKC")
     .toLowerCase()
     // Whitespace controls separate words, so they become a space before
@@ -111,7 +152,7 @@ const lookNameKey = (name: string): string =>
     .normalize("NFKC")
     // NFKC expands a vulgar fraction such as ½ to 1 + U+2044 + 2; the
     // fraction slash reads as the plain slash in "1/2".
-    .replaceAll("\u2044", "/")
+    .replace(/[\u2044\u2215]/gu, "/")
     .replace(/\s+/gu, " ")
     .trim();
 
@@ -168,24 +209,48 @@ const LEGACY_BLANK_LABEL = "Untitled look";
 
 const rendersBlank = (value: unknown): boolean =>
   typeof value === "string" &&
-  value.replace(BLANK_RENDERING, "").trim().length === 0;
+  !hasVisibleLabel(value);
 
 // A room saved before the visible-text guard (#1154) could carry a look
 // whose name or sample alt renders as nothing: the base schema only
 // required trim().min(1), so both parsed. Rejecting the whole room on read
 // would strand it, so the room-read parser normalizes those legacy labels
-// to a visible fallback before validation. New writes still go through the
-// strict `memeLook` / `memeLookCatalogue` schemas and are rejected (see
-// meme-look-schemas-guards.test.ts). The normalizer never throws: anything
-// it does not recognize is passed through for validation to reject.
+// to a visible fallback before validation. The same applies to a label
+// carrying the bidi/format/control or lone-surrogate characters the label
+// guard now refuses: strip them (whitespace controls become a space, so
+// "Deep\tfried" stays two words) and fall back when nothing visible
+// remains. A label without those characters is returned untouched, so
+// healthy retained rooms keep their exact bytes. New writes still go
+// through the strict `memeLook` / `memeLookCatalogue` schemas and are
+// rejected (see meme-look-schemas-guards.test.ts). The normalizer never
+// throws: anything it does not recognize is passed through for validation
+// to reject.
+const cleanLegacyLabel = (value: unknown): unknown => {
+  if (
+    typeof value !== "string" ||
+    (!LONE_SURROGATE.test(value) && !FORBIDDEN_LABEL_CHARS.test(value))
+  )
+    return value;
+  return value
+    .replace(/[\t\n\v\f\r\u0085\u2028\u2029]/gu, " ")
+    .replace(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu,
+      "",
+    )
+    .replace(/(?![\u200C\u200D])[\p{Cf}\p{Cc}]/gu, "")
+    .replace(/ {2,}/gu, " ")
+    .trim();
+};
 const normalizeLegacyLookLabels = (look: unknown): unknown => {
   if (typeof look !== "object" || look === null) return look;
   const out = { ...(look as Record<string, unknown>) };
-  const name = rendersBlank(out.name) ? LEGACY_BLANK_LABEL : out.name;
+  const cleanedName = cleanLegacyLabel(out.name);
+  const name = rendersBlank(cleanedName) ? LEGACY_BLANK_LABEL : cleanedName;
   out.name = name;
   if (typeof out.sample === "object" && out.sample !== null) {
     const sample = { ...(out.sample as Record<string, unknown>) };
-    if (rendersBlank(sample.alt)) sample.alt = name;
+    const cleanedAlt = cleanLegacyLabel(sample.alt);
+    sample.alt = rendersBlank(cleanedAlt) ? name : cleanedAlt;
     out.sample = sample;
   }
   return out;

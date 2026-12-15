@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  stockControlProfileProblem,
+  stockCandidateSchema,
   stockPumpEvidenceSchema,
   stockUnderlyingReferencePriceSchema,
 } from "../src/stock-assets/contracts";
@@ -108,5 +110,100 @@ describe("stock underlying reference price contract", () => {
       stockUnderlyingReferencePriceSchema.safeParse(referencePrice("1"))
         .success,
     ).toBe(true);
+  });
+});
+
+describe("stock visible text contract", () => {
+  const candidate = (overrides: Record<string, unknown> = {}) => ({
+    identity: {
+      chain: "solana:mainnet-beta",
+      mint: KEY,
+      issuer_id: "issuer-1",
+      instrument_id: "instrument-1",
+    },
+    symbol: "ACME",
+    name: "Acme Corp",
+    admission: "disabled",
+    reason: "CURRENT_EVIDENCE_REQUIRED",
+    ...overrides,
+  });
+
+  it("rejects blank-rendering evidence refs, symbols and names", () => {
+    for (const blank of ["   ", "\u2800", "\u200b", "\u00a0"]) {
+      expect(
+        stockPumpEvidenceSchema.safeParse(pumpEvidence({ evidence_ref: blank }))
+          .success,
+      ).toBe(false);
+      expect(stockCandidateSchema.safeParse(candidate({ symbol: blank })).success).toBe(false);
+      expect(stockCandidateSchema.safeParse(candidate({ name: blank })).success).toBe(false);
+    }
+    expect(stockCandidateSchema.safeParse(candidate()).success).toBe(true);
+  });
+  it("rejects embedded bidi, control and lone-surrogate characters", () => {
+    // The blank-rendering strip only proves some visible text remains, so
+    // spoofing characters inside visible text used to pass: a bidi
+    // override reorders the rendered symbol, a control/newline corrupts
+    // the single-line listing, and a lone surrogate is not blank-rendering
+    // at all, so it passed even alone and would encode as U+FFFD.
+    for (const spoofed of [
+      "SPY\u202Ex",
+      "Acme\u2066Corp\u2069",
+      "fixture\u0007-1",
+      "Acme\nCorp",
+      "Acme\u2028Corp",
+      "Acme\u2029Corp",
+      "SPY\uD800x",
+      "\uD800",
+      "\uDC00",
+    ]) {
+      expect(
+        stockPumpEvidenceSchema.safeParse(pumpEvidence({ evidence_ref: spoofed }))
+          .success,
+      ).toBe(false);
+      expect(stockCandidateSchema.safeParse(candidate({ symbol: spoofed })).success).toBe(false);
+      expect(stockCandidateSchema.safeParse(candidate({ name: spoofed })).success).toBe(false);
+    }
+    // Legitimate shaping inside visible text keeps working.
+    expect(
+      stockCandidateSchema.safeParse(candidate({ name: "Acme\u200cCorp" })).success,
+    ).toBe(true);
+    expect(stockCandidateSchema.safeParse(candidate()).success).toBe(true);
+  });
+});
+
+describe("stock control profile permanent delegate", () => {
+  const profile = {
+    extensions: [] as string[],
+    mint_authority: null,
+    freeze_authority: null,
+    metadata_pointer_authority: null,
+    metadata_address: null,
+    token_metadata_update_authority: null,
+    permanent_delegate: null,
+    scaled_ui_amount_authority: null,
+    pausable_authority: null,
+    transfer_hook_authority: null,
+    transfer_hook_program: null,
+    confidential_transfer_authority: null,
+    confidential_transfer_auto_approve_new_accounts: null,
+    confidential_transfer_auditor_elgamal_pubkey: null,
+    default_account_state: null,
+  };
+
+  it("refuses a PermanentDelegate extension that names no delegate", () => {
+    expect(
+      stockControlProfileProblem({
+        ...profile,
+        extensions: ["PermanentDelegate"],
+      }),
+    ).toBe("STOCK_PERMANENT_DELEGATE_UNAVAILABLE");
+    expect(
+      stockControlProfileProblem({
+        ...profile,
+        extensions: ["PermanentDelegate"],
+        permanent_delegate: KEY,
+      }),
+    ).toBeNull();
+    expect(stockControlProfileProblem(profile)).toBeNull();
   });
 });

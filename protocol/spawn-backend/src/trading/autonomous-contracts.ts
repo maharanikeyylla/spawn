@@ -125,6 +125,15 @@ export const autonomousMandateSchema = z
   })
   .strict()
   .refine(
+    // A fixture-consensus decision is a consensus of model calls: a
+    // mandate allowing none can never reach one.
+    (v) => v.decision_mode !== "fixture_consensus" || v.max_model_calls > 0,
+    {
+      path: ["max_model_calls"],
+      message: "fixture_consensus mandate must allow model calls",
+    },
+  )
+  .refine(
     (v) =>
       v.target_weight_bps <= v.max_position_bps &&
       v.max_order_bps <= v.max_position_bps &&
@@ -235,6 +244,11 @@ export const autonomousSnapshotSchema = autonomousSnapshotObject.refine(
     v.available_at_ms <= v.decision_at_ms &&
     v.signal_observed_at_ms <= v.signal_available_at_ms &&
     v.signal_available_at_ms <= v.decision_at_ms &&
+    v.quote_observed_at_ms <= v.decision_at_ms &&
+    // A signal that expires at or before it becomes available was
+    // never usable (the mark schema requires the same live window);
+    // expiry before the decision stays representable as stale.
+    v.signal_available_at_ms < v.signal_expires_at_ms &&
     (v.base_mark === null || v.base_mark.available_at_ms <= v.decision_at_ms) &&
     (v.quote_mark === null ||
       v.quote_mark.available_at_ms <= v.decision_at_ms) &&
@@ -268,7 +282,20 @@ export const autonomousExecutionObservationSchema =
     execution_fee_quote_raw: true,
     stock_session_available: true,
     stock_evidence_expires_at_ms: true,
-  });
+  })
+  .refine(
+    (v) =>
+      // The pick() dropped the snapshot's causal refine: an execution
+      // observation is a projection of a decision snapshot, so it cannot
+      // become available before its event, its two marks cannot name one
+      // asset, and its quote cannot expire before it was observed.
+      v.event_at_ms <= v.available_at_ms &&
+      (v.base_mark === null ||
+        v.quote_mark === null ||
+        v.base_mark.asset_id !== v.quote_mark.asset_id) &&
+      v.quote_observed_at_ms < v.quote_expires_at_ms,
+    "Execution observation must be causal, with distinct mark assets and a live quote window",
+  );
 export type AutonomousMarketObservation = z.infer<
   typeof autonomousExecutionObservationSchema
 >;

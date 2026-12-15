@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { hash } from "./plan.mjs";
+import { isCliEntry } from "./cli-entry.mjs";
 const coverageModule = new URL(
   "../../protocol/spawn-backend/src/external-work/bull-room-coverage.ts",
   import.meta.url,
@@ -29,7 +30,12 @@ const snapshot = new URL(
 
 /** Export only fields shown in the public atlas. A runtime workspace, room roster,
  * operator grant, private artifact or wallet is never an input to this projection. */
-export function projectBullCatalogue(rooms, nativeTargets) {
+export function projectBullCatalogue(roomsInput, nativeTargets) {
+  // Materialize once, like nativeTargets below: a one-shot iterable (e.g. a
+  // generator) must feed both the duplicate-id validation and the
+  // projection, or validation would exhaust it and the projection would
+  // fail on rooms.map instead of emitting the catalogue.
+  const rooms = [...roomsInput];
   // Room, stage and native-target ids key the projected catalogue (the
   // acceptance register requires their union to be unique), and an exchange
   // must name one of them. Duplicate residents already throw below; hold the
@@ -59,7 +65,15 @@ export function projectBullCatalogue(rooms, nativeTargets) {
             throw new Error(`Duplicate stage ${step.id} in room ${room.id}`);
           stageIds.add(step.id);
         }
+        // The coverage schema keys a room's exchanges by target, so two
+        // edges to one target are one identity twice: refuse them here
+        // instead of emitting an atlas assessBullRoomCoverage then rejects
+        // with a generic duplicate-identity error.
+        const exchangeTargets = new Set();
         for (const edge of room.exchanges) {
+          if (exchangeTargets.has(edge.target))
+            throw new Error(`Duplicate exchange target ${edge.target} in room ${room.id}`);
+          exchangeTargets.add(edge.target);
           if (!roomIds.has(edge.target) && !targetIds.has(edge.target))
             throw new Error(`Unknown exchange target ${edge.target} in room ${room.id}`);
         }
@@ -161,18 +175,4 @@ async function main(args) {
       "\n}\n",
   );
 }
-// Node resolves symlinks for import.meta.url but keeps process.argv[1] as typed,
-// so a lexical comparison skipped main() for a linked script or directory: the
-// command printed nothing and exited 0, which reads as an empty register.
-function isCliEntry(entryArg) {
-  if (!entryArg) return false;
-  const self = fileURLToPath(import.meta.url);
-  const entry = resolve(entryArg);
-  try {
-    return realpathSync(self) === realpathSync(entry);
-  } catch {
-    return self === entry;
-  }
-}
-
-if (isCliEntry(process.argv[1])) await main(process.argv.slice(2));
+if (isCliEntry(import.meta)) await main(process.argv.slice(2));

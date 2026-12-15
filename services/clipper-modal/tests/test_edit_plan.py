@@ -124,14 +124,30 @@ class EditManifestTest(unittest.TestCase):
         self.assertIn(green + "STRASSE", document)
         self.assertIn(green + "ΟΔΟΣ", document)
 
-    def test_overlapping_sentence_fallback_remains_untimed(self):
+    def test_adjacent_sentence_fallback_remains_untimed(self):
         plan = read_edit_manifest(fixture())
         del plan["caption_words"]
-        plan["captions"] = [{"from_ms": 0, "to_ms": 2000, "text": "First voice"},
-                            {"from_ms": 1000, "to_ms": 3000, "text": "Second voice"}]
+        plan["captions"] = [{"from_ms": 0, "to_ms": 1500, "text": "First voice"},
+                            {"from_ms": 1500, "to_ms": 3000, "text": "Second voice"}]
         parsed = read_edit_manifest(envelope(plan))
         self.assertEqual(parsed["captions"], plan["captions"])
         self.assertNotIn("caption_words", parsed)
+
+    def test_caption_words_match_captions_listed_out_of_order(self):
+        # _cues allows out-of-order non-overlapping caption listings; the
+        # word comparison must read them in time order like the words.
+        plan = read_edit_manifest(fixture())
+        plan["captions"] = [{"from_ms": 1500, "to_ms": 3000, "text": "Second voice"},
+                            {"from_ms": 0, "to_ms": 1500, "text": "First voice"}]
+        plan["caption_words"] = [
+            {"from_ms": 0, "to_ms": 700, "text": "First"},
+            {"from_ms": 800, "to_ms": 1400, "text": "voice"},
+            {"from_ms": 1500, "to_ms": 2200, "text": "Second"},
+            {"from_ms": 2300, "to_ms": 3000, "text": "voice"},
+        ]
+        parsed = read_edit_manifest(envelope(plan))
+        self.assertEqual(parsed["captions"], plan["captions"])
+        self.assertEqual(parsed["caption_words"], plan["caption_words"])
 
     def test_worker_admission_binds_the_plan_and_keeps_legacy_request_unchanged(self):
         request = {"job_id": "render_edit_fixture", "source_get_url": "https://objects.example.com/source.mp4",

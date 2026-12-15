@@ -171,4 +171,57 @@ describe("durable original validity authorization",()=>{
     expect(()=>journal.reserve(subject,id,"approve",window)).toThrow();
     expect(sql.exec("SELECT request_id FROM bull_base_validity_journal_v1")).toEqual([]);
   });
+  it("maps malformed resolved scope, throwing resolver, and accessor-backed resolution to DomainError(409)",async()=>{
+    await approve();
+    const malformedJournal=new BaseBullValidityJournal(sql,fn=>sql.transaction(fn),{
+      resolve:()=>({scope:{ownerId:"bad"} as never,observedBlock:window.firstBlock}),
+    },()=>now);
+    expect(()=>malformedJournal.reserve(subject,id,"approve",window)).toThrow(
+      expect.objectContaining({code:"BULL_BASE_VALIDITY_AUTHORITY_REQUIRED",status:409}),
+    );
+
+    const throwingJournal=new BaseBullValidityJournal(sql,fn=>sql.transaction(fn),{
+      resolve:()=>{throw new Error("resolver-boom");},
+    },()=>now);
+    expect(()=>throwingJournal.reserve(subject,id,"approve",window)).toThrow(
+      expect.objectContaining({code:"BULL_BASE_VALIDITY_AUTHORITY_REQUIRED",status:409}),
+    );
+
+    let blockReads=0;
+    const accessorResolved={scope:{ownerId:"buyer-owner"}} as never;
+    Object.defineProperty(accessorResolved,"observedBlock",{
+      enumerable:true,
+      get(){ blockReads++; return window.firstBlock; },
+    });
+    const accessorJournal=new BaseBullValidityJournal(sql,fn=>sql.transaction(fn),{
+      resolve:()=>accessorResolved,
+    },()=>now);
+    expect(()=>accessorJournal.reserve(subject,id,"approve",window)).toThrow(
+      expect.objectContaining({code:"BULL_BASE_VALIDITY_AUTHORITY_REQUIRED",status:409}),
+    );
+    expect(blockReads).toBe(0);
+  });
+  it("fails closed on non-positive, non-integer, or throwing clocks across reserve and status",async()=>{
+    await approve();
+    const reserved=journal.reserve(subject,id,"approve",window);
+    expect(reserved.state).toBe("reserved");
+    // Advance past expiry first so only a broken clock could revive it.
+    now=expiresAtMs+10_000;
+    expect(journal.status(id,"approve")?.state).toBe("expired_hold");
+    for(const badNow of [0,-1,Number.NaN,Number.POSITIVE_INFINITY,1.5]){
+      now=badNow;
+      expect(()=>journal.reserve(subject,id,"approve",window)).toThrow(
+        expect.objectContaining({code:"BULL_BASE_VALIDITY_AUTHORITY_REQUIRED",status:409}),
+      );
+      expect(()=>journal.status(id,"approve")).toThrow(
+        expect.objectContaining({code:"BULL_BASE_VALIDITY_AUTHORITY_REQUIRED",status:409}),
+      );
+    }
+    const throwingJournal=new BaseBullValidityJournal(sql,<T>(fn:()=>T)=>sql.transaction(fn),{
+      resolve:()=>null,
+    },()=>{throw new Error("clock unavailable");});
+    expect(()=>throwingJournal.status(id,"approve")).toThrow(
+      expect.objectContaining({code:"BULL_BASE_VALIDITY_AUTHORITY_REQUIRED",status:409}),
+    );
+  });
 });

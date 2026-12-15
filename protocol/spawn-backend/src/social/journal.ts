@@ -1,4 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2.js";
+import { hasVisibleContent } from "../../../src/features/models/providerDisplaySchema";
 import { hash, rows, type SqlLike } from "../common";
 import type { PublisherPost, SocialScope } from "./publisher-client";
 import { SocialExportLedger } from "./export-cleanup";
@@ -47,6 +48,12 @@ interface PostObservation {
   version: number | null;
   status: string | null;
   targets: PublisherPost["targets"] | null;
+  // Publication evidence is validated in observe() before the targets
+  // are projected (the projection drops remote_id); only this
+  // confirmation is retained for the read-only recheck, never raw IDs.
+  // Absent on observations written before it existed: a published post
+  // without it is unconfirmed and its export stays retained.
+  published_confirmed?: boolean;
   state: "active" | "terminal" | "unknown";
 }
 const label = (value: unknown): value is string =>
@@ -196,28 +203,26 @@ function qualifiedPost(review: SocialReview, value: PublisherPost): boolean {
 function terminalPost(
   status: string | null,
   targets: PublisherPost["targets"] | null,
+  publishedConfirmed: boolean | undefined,
 ): boolean {
   if (!targets?.length) return false;
   // A cancelled post is finished, as export cleanup already treats it:
-  // the publisher moves no target out of "cancelled".
+  // the publisher moves no target out of "cancelled", and cancellation
+  // needs no publication evidence. A failed target can still be
+  // retried, so "failed" and "partially_published" posts are not
+  // terminal either: the export they reference must stay retained,
+  // exactly as finished() in export-cleanup.ts already holds it.
+  // Published status alone is not confirmation either: finished()
+  // releases only when every published target carries a visible
+  // remote_id, so the journal requires the same evidence, validated
+  // in observe() before the stored targets are projected.
   if (status === "cancelled")
     return targets.every((target) => target.status === "cancelled");
-  if (
-    !targets.every(
-      (target) => target.status === "published" || target.status === "failed",
-    )
-  )
-    return false;
-  const published = targets.filter(
-    (target) => target.status === "published",
-  ).length;
-  return status === "published"
-    ? published === targets.length
-    : status === "failed"
-      ? published === 0
-      : status === "partially_published" &&
-        published > 0 &&
-        published < targets.length;
+  return (
+    status === "published" &&
+    publishedConfirmed === true &&
+    targets.every((target) => target.status === "published")
+  );
 }
 // Ordinal ID order: localeCompare would make the identity hash depend on the
 // host locale, and some locales ignore "-"/"_" so tied IDs keep input order.
@@ -287,6 +292,15 @@ export class SocialJournal implements SocialJournalPort {
     );
     return found.length ? storedReview(found[0].body) : null;
   }
+  private readClock(): number | null {
+    if (typeof this.now !== "function") return null;
+    try {
+      const now = this.now();
+      return expiration(now) ? now : null;
+    } catch {
+      return null;
+    }
+  }
   approve(scope: SocialScope, id: string, hash: string): SocialReview {
     return this.transaction(() => {
       const review = this.get(scope, id);
@@ -299,8 +313,8 @@ export class SocialJournal implements SocialJournalPort {
       if (review.request_hash !== hash)
         throw new SocialJournalError("SOCIAL_REVIEW_CHANGED", 409);
       if (!review.approved) {
-        const now = this.now();
-        if (!expiration(now))
+        const now = this.readClock();
+        if (now === null)
           throw new SocialJournalError("SOCIAL_CLOCK_INVALID", 500);
         if (review.expires_at_ms <= now)
           throw new SocialJournalError("SOCIAL_REVIEW_EXPIRED", 409);
@@ -429,6 +443,7 @@ export class SocialJournal implements SocialJournalPort {
         version: prior?.version ?? null,
         status: prior?.status ?? null,
         targets: prior?.targets ?? null,
+        published_confirmed: prior?.published_confirmed,
         state: "unknown",
       });
       return revision;
@@ -462,6 +477,19 @@ export class SocialJournal implements SocialJournalPort {
         observation.post_id = post.id;
         observation.version = post.version;
         observation.status = post.status;
+        // Validate the publication evidence now, before the projection
+        // below drops remote_id: a published post is confirmed only
+        // when every target is published with a visible remote_id,
+        // the same evidence finished() in export-cleanup.ts requires.
+        // Only the confirmation is retained, not the raw IDs.
+        observation.published_confirmed =
+          post.status === "published" &&
+          post.targets.every(
+            (target) =>
+              target.status === "published" &&
+              typeof target.remote_id === "string" &&
+              hasVisibleContent(target.remote_id),
+          );
         observation.targets = post.targets.map(
           ({ id, account_id, platform, status }) => ({
             id,
@@ -470,7 +498,11 @@ export class SocialJournal implements SocialJournalPort {
             status,
           }),
         );
-        observation.state = terminalPost(post.status, observation.targets)
+        observation.state = terminalPost(
+          post.status,
+          observation.targets,
+          observation.published_confirmed,
+        )
           ? "terminal"
           : ["queued", "publishing"].includes(post.status) ||
               post.targets.some((target) =>
@@ -489,8 +521,8 @@ export class SocialJournal implements SocialJournalPort {
   ): SocialExportReferenceState {
     const snap = snapshotReferencePointer(pointer);
     if (!snap) return "unknown";
-    const now = this.now();
-    if (!expiration(now)) return "unknown";
+    const now = this.readClock();
+    if (now === null) return "unknown";
     if (snap.expires_at_ms > now) return "active";
     try {
       // Older reviews contain the raw lease URL, not an indexed export key.
@@ -566,7 +598,11 @@ export class SocialJournal implements SocialJournalPort {
         if (observation.state === "active") state = "active";
         else if (
           observation.state !== "terminal" ||
-          !terminalPost(observation.status, observation.targets)
+          !terminalPost(
+            observation.status,
+            observation.targets,
+            observation.published_confirmed,
+          )
         ) {
           if (state !== "active") state = "unknown";
         }

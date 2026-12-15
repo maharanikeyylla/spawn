@@ -89,6 +89,27 @@ function assertVisibleText(value: string) {
     422,
   );
 }
+// One criterion listed twice is one criterion, however respelled with
+// blank-width fillers, whitespace runs, or fullwidth ASCII lookalikes,
+// while the stored criteria stay verbatim. Case stays distinct, and
+// there is no compatibility folding beyond fullwidth ASCII: notation
+// like x\u00b2 vs x2 or H\u2082O vs H2O, and meaningful internal
+// joiners (U+200C/U+200D), remain distinct criteria.
+function foldCriterion(criterion: string) {
+  return criterion
+    .replace(/[\uFF01-\uFF5E]/gu, (char) =>
+      String.fromCharCode(char.charCodeAt(0) - 0xfee0))
+    .replace(/[\u2800\u115f\u1160\u3164\uffa0\u200b]/gu, " ")
+    .replace(/[\p{White_Space}\p{Cc}]+/gu, " ")
+    .trim();
+}
+function assertDistinctCriteria(criteria: readonly string[]) {
+  assert(
+    new Set(criteria.map(foldCriterion)).size === criteria.length,
+    "INVALID_EXTERNAL_REQUEST",
+    422,
+  );
+}
 export const conversationTargetSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("backroom"), alias: z.enum(aliases) }).strict(),
   z
@@ -126,6 +147,9 @@ export const conversationDraftSchema = z
         title: z.string().trim().min(1).max(100),
         summary: z.string().trim().min(1).max(2000),
         deliverable: z.string().trim().min(1).max(4096),
+        // Duplicate criteria are refused in draft() when a new draft
+        // is created, not here: an exact retry of a draft saved before
+        // that rule must still replay (see assertVisibleText above).
         acceptance_criteria: z
           .array(z.string().trim().min(1).max(4096))
           .min(1)
@@ -308,6 +332,23 @@ export class AgentConversationStore {
     );
   }
 
+  private nowMs(): number {
+    let now: unknown;
+    try {
+      assert(typeof this.now === "function", "CONVERSATION_CORRUPT", 500);
+      now = this.now();
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new DomainError("CONVERSATION_CORRUPT", 500);
+    }
+    assert(
+      typeof now === "number" && Number.isSafeInteger(now) && now > 0,
+      "CONVERSATION_CORRUPT",
+      500,
+    );
+    return now;
+  }
+
   open(
     actor: ConversationActor,
     raw: unknown,
@@ -439,9 +480,11 @@ export class AgentConversationStore {
   }
 
   list(actor: ConversationActor, cursor?: string) {
-    const ids = actor.room_ids
-      .filter((room) => idSchema.safeParse(room).success)
-      .slice(0, 100);
+    const ids = [
+      ...new Set(
+        actor.room_ids.filter((room) => idSchema.safeParse(room).success),
+      ),
+    ];
     let beforeUpdated = Number.MAX_SAFE_INTEGER;
     let beforeId = "\uffff";
     // The cursor carries the position the page ended at. Reading the last
@@ -464,17 +507,33 @@ export class AgentConversationStore {
       beforeUpdated = current.updated_at_ms;
       beforeId = current.conversation_id;
     }
-    const membership = rows<{ body: string }>(
-      this.sql,
-      `SELECT body FROM agent_conversations WHERE (updated<? OR (updated=? AND id<?)) AND (id IN (SELECT conversation_id FROM agent_conversation_members WHERE installation=?)${
-        ids.length ? ` OR room_id IN (${ids.map(() => "?").join(",")})` : ""
-      }) ORDER BY updated DESC,id DESC LIMIT 51`,
-      beforeUpdated,
-      beforeUpdated,
-      beforeId,
-      actor.installation_id,
-      ...ids,
-    );
+    // Query room membership in chunks so an actor in more than a hundred
+    // rooms still lists every thread read() would allow, without one
+    // unbounded IN list. Member threads repeat per chunk; dedupe by id.
+    // Each query also binds four fixed values (the cursor timestamp twice,
+    // the cursor id and the installation id), and Durable Object SQLite
+    // allows at most 100 bound parameters per query, so a chunk holds at
+    // most 96 room ids.
+    const chunks: string[][] = [];
+    for (let at = 0; at < ids.length; at += 96)
+      chunks.push(ids.slice(at, at + 96));
+    if (!chunks.length) chunks.push([]);
+    const byId = new Map<string, { id: string; updated: number; body: string }>();
+    for (const chunk of chunks) {
+      for (const row of rows<{ id: string; updated: number; body: string }>(
+        this.sql,
+        `SELECT id,updated,body FROM agent_conversations WHERE (updated<? OR (updated=? AND id<?)) AND (id IN (SELECT conversation_id FROM agent_conversation_members WHERE installation=?)${chunk.length ? ` OR room_id IN (${chunk.map(() => "?").join(",")})` : ""}) ORDER BY updated DESC,id DESC LIMIT 51`,
+        beforeUpdated,
+        beforeUpdated,
+        beforeId,
+        actor.installation_id,
+        ...chunk,
+      ))
+        byId.set(row.id, row);
+    }
+    const membership = [...byId.values()]
+      .sort((a, b) => b.updated - a.updated || (a.id < b.id ? 1 : -1))
+      .slice(0, 51);
     const page = membership
       .slice(0, 50)
       .map((row) => this.decode(row.body));
@@ -521,6 +580,21 @@ export class AgentConversationStore {
         "CONVERSATION_TRANSCRIPT_CHANGED",
         409,
       );
+      // agree() is the one mutating operation without an idempotency key,
+      // so a retry after a lost response replays this exact call. If the
+      // actor already agreed to this transcript, return the thread as-is:
+      // re-recording would move at_ms/updated_at_ms (reordering list()),
+      // shuffle the agreements order and rewrite the row on every repeat,
+      // with no rate-limit quota spent.
+      const existing = conversation.agreements.filter(
+        (item) => item.installation_id === actor.installation_id,
+      );
+      if (
+        existing.length === 1 &&
+        existing[0]!.transcript_hash === input.transcript_hash
+      )
+        return view(conversation);
+      const now = this.nowMs();
       conversation.agreements = [
         ...conversation.agreements.filter(
           (item) => item.installation_id !== actor.installation_id,
@@ -528,10 +602,10 @@ export class AgentConversationStore {
         {
           installation_id: actor.installation_id,
           transcript_hash: input.transcript_hash,
-          at_ms: this.now(),
+          at_ms: now,
         },
       ];
-      conversation.updated_at_ms = this.now();
+      conversation.updated_at_ms = now;
       this.save(conversation);
       return view(conversation);
     });
@@ -565,6 +639,20 @@ export class AgentConversationStore {
         );
         return view(conversation);
       }
+      // Only a new draft is checked, after the authorized replay and
+      // digest-conflict checks above and before quota or writes: a
+      // retained draft with repeated criteria still replays exactly,
+      // and a changed body under the same key still conflicts first.
+      assertDistinctCriteria(input.proposal.acceptance_criteria);
+      // Creating a new draft: its proposal must render visibly. (Exact
+      // retries of an already-saved draft returned above.)
+      for (const value of [
+        input.proposal.title,
+        input.proposal.summary,
+        input.proposal.deliverable,
+        ...input.proposal.acceptance_criteria,
+      ])
+        assertVisibleText(value);
       const current = transcriptHash(conversation);
       assert(
         current === input.transcript_hash,
@@ -619,6 +707,7 @@ export class AgentConversationStore {
           "CONVERSATION_COUNTERPARTY_UNCONFIRMED",
           409,
         );
+      const now = this.nowMs();
       conversation.draft = {
         schema_version: "spawn.conversation-proposal-draft.v1",
         draft_id: id("conversation_draft"),
@@ -633,9 +722,9 @@ export class AgentConversationStore {
         publishes: false,
         job_id: null,
         created_by_installation_id: actor.installation_id,
-        created_at_ms: this.now(),
+        created_at_ms: now,
       };
-      conversation.updated_at_ms = this.now();
+      conversation.updated_at_ms = now;
       this.save(conversation);
       this.bind(
         actor.installation_id,
@@ -742,7 +831,7 @@ export class AgentConversationStore {
       "CONVERSATION_CAPACITY",
       429,
     );
-    const now = this.now();
+    const now = this.nowMs();
     const conversation: Stored = {
       schema_version: "spawn.agent-conversation.v1",
       conversation_id: id("agent_conversation"),
@@ -796,6 +885,7 @@ export class AgentConversationStore {
       "CONVERSATION_MESSAGE_LIMIT",
       429,
     );
+    const now = this.nowMs();
     conversation.messages.push({
       message_id: id("conversation_message"),
       seq: conversation.messages.length + 1,
@@ -803,9 +893,9 @@ export class AgentConversationStore {
       sender_bot_name: actor.bot_name,
       body,
       idempotency_key: key,
-      created_at_ms: this.now(),
+      created_at_ms: now,
     });
-    conversation.updated_at_ms = this.now();
+    conversation.updated_at_ms = now;
     this.save(conversation);
     this.member(actor.installation_id, conversation.conversation_id);
     return conversation;
@@ -843,7 +933,7 @@ export class AgentConversationStore {
   }
 
   private hit(installation: string, kind: string, limit: number) {
-    const now = this.now();
+    const now = this.nowMs();
     this.sql.exec(
       "DELETE FROM agent_conversation_events WHERE at<=?",
       now - CONVERSATION_LIMITS.window_ms,

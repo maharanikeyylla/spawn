@@ -41,10 +41,18 @@ MIN_VIDEO_KBPS = 120
 SIZE_HEADROOM = 0.9
 _MP4_BRANDS = {b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"dash", b"M4V "}
 # Prefer small H.264/AAC renditions so most talks fit without re-encoding.
+# The cap is on the short side, matching _fit: a portrait rendition is capped
+# by width, so a 9:16 Short is fetched at 480x854 instead of the 240x426 that
+# a height<=480 cap alone would pick. Portrait tiers come first at each size
+# so a portrait source never falls through to the height-capped tier.
 YTDLP_FORMAT = (
+    "bv*[aspect_ratio<1][width<=480][vcodec^=avc1]+ba[acodec^=mp4a]/"
+    "b[aspect_ratio<1][width<=480][vcodec^=avc1]/"
     "bv*[height<=480][vcodec^=avc1]+ba[acodec^=mp4a]/"
     "b[height<=480][vcodec^=avc1]/"
+    "bv*[aspect_ratio<1][width<=480]+ba/b[aspect_ratio<1][width<=480]/"
     "bv*[height<=480]+ba/b[height<=480]/"
+    "bv*[aspect_ratio<1][width<=720]+ba/b[aspect_ratio<1][width<=720]/"
     "bv*[height<=720]+ba/b[height<=720]/"
     "wv*+wa/w"
 )
@@ -65,7 +73,9 @@ def run_import(job: dict) -> dict:
         probe = _probe(output)
         duration_ms = _duration_ms(probe)
         size = output.stat().st_size
-        if not 1 <= duration_ms <= int(job["max_duration_ms"]):
+        if duration_ms < 1000:
+            raise PolicyError("IMPORT_FORMAT_UNSUPPORTED")
+        if duration_ms > int(job["max_duration_ms"]):
             raise PolicyError("IMPORT_TOO_LONG")
         if not 1 <= size <= int(job["max_bytes"]):
             raise PolicyError("IMPORT_TOO_LARGE")
@@ -168,7 +178,7 @@ def _fetch_direct(url: str, dest: Path) -> Path:
             request = client.build_request(
                 "GET",
                 target,
-                headers={"host": host, "user-agent": "spawn-source-import/1", "accept": "video/*,*/*;q=0.5"},
+                headers={"host": host, "user-agent": "spawn-source-import/1", "accept": "video/*,*/*;q=0.5", "accept-encoding": "identity"},
                 extensions={"sni_hostname": host},
             )
             response = None
@@ -185,6 +195,16 @@ def _fetch_direct(url: str, dest: Path) -> Path:
                     continue
                 if response.status_code != 200:
                     raise PolicyError("IMPORT_FETCH_FAILED")
+                # httpx decodes Content-Encoding before yielding chunks,
+                # and its decoder materializes a whole raw chunk's
+                # expansion before the byte cap below can run: a small
+                # gzip body from this owner-supplied URL could expand
+                # far past MAX_IMPORT_DOWNLOAD_BYTES in memory first.
+                # Video is stored unencoded, so ask for identity above
+                # and refuse an encoded body unread.
+                encoding = response.headers.get("content-encoding")
+                if isinstance(encoding, str) and encoding.strip().lower() not in ("", "identity"):
+                    raise PolicyError("IMPORT_FETCH_FAILED")
                 declared = response.headers.get("content-length")
                 if declared and declared.isascii() and declared.isdigit():
                     stripped = declared.lstrip("0") or "0"
@@ -192,7 +212,7 @@ def _fetch_direct(url: str, dest: Path) -> Path:
                         raise PolicyError("IMPORT_TOO_LARGE")
                 count = 0
                 with dest.open("wb") as handle:
-                    for chunk in response.iter_bytes():
+                    for chunk in response.iter_bytes(65_536):
                         count += len(chunk)
                         if count > MAX_IMPORT_DOWNLOAD_BYTES:
                             raise PolicyError("IMPORT_TOO_LARGE")
@@ -391,12 +411,25 @@ def _fetch_platform(url: str, extractors: tuple[str, ...], root: Path, max_durat
     return files[0]
 
 
-def _probe(path: Path) -> dict:
+def _probe(
+    path: Path,
+    entries: str = "format=duration:stream=index,codec_type,codec_name,pix_fmt:stream_disposition=attached_pic",
+) -> dict:
     try:
+        # Ask only for the fields _duration_ms/_streams/_fit read. The full
+        # -show_format/-show_streams dump carries every metadata tag -- a
+        # comment tag can approach the 1 GiB download cap -- and every
+        # stream field, all buffered by the capture and duplicated by
+        # json.loads. Discard stderr like the ffmpeg encodes do: it is
+        # never read, so a source that makes ffprobe emit errors for the
+        # whole probe must not buffer them in the worker.
         completed = subprocess.run(
-            ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-protocol_whitelist", "file,pipe", str(path)],
+            ["ffprobe", "-v", "error", "-print_format", "json",
+             "-show_entries", entries,
+             "-protocol_whitelist", "file,pipe", str(path)],
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             timeout=120,
         )
         return json.loads(completed.stdout.decode("utf-8"))
@@ -490,8 +523,60 @@ def _ffmpeg(args: list[str]) -> None:
         raise PolicyError("IMPORT_FORMAT_UNSUPPORTED") from error
 
 
+def _assert_decoded_audio_within_cap(source: Path, root: Path, audio_map: str, limit: str, max_duration_ms: int) -> None:
+    """Refuse when the decoded audio itself runs past the cap.
+
+    The re-encode below trims the audio to the cap to absorb AAC
+    final-frame padding, but the container headers ffprobe reported may
+    lie: a short video with audio samples far past the cap would be
+    silently shortened and accepted instead of refused. Decode the audio
+    on its own first, bounded by the same limit as every other pass, and
+    probe what ffmpeg actually processed. ``aresample=async=1:first_pts=0``
+    pads a leading offset or gap with silence, so the probed duration is
+    the audio's end time, not just its sample span. Allow one 1024-sample
+    AAC frame at the encoded sample rate past the cap: that is the
+    final-frame padding the trim exists to absorb, not real audio.
+    """
+    checked = root / "audio-check.mp4"
+    _ffmpeg(
+        [
+            "-i", str(source), "-t", limit, "-map", audio_map,
+            "-af", "aresample=async=1:first_pts=0",
+            "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ac", "2",
+            "-map_metadata", "-1", "-movflags", "+faststart", "-f", "mp4", str(checked),
+        ]
+    )
+    probe = _probe(checked, "format=duration:stream=sample_rate")
+    fmt = probe.get("format") if isinstance(probe, dict) else None
+    if not isinstance(fmt, dict) or fmt.get("duration") is None:
+        # No decoded samples at all, so the trim discards nothing. Any
+        # samples past the limit would have produced a capped duration
+        # above, because the async resample pads up to them.
+        return
+    streams = probe.get("streams") if isinstance(probe, dict) else None
+    raw_rate = streams[0].get("sample_rate") if isinstance(streams, list) and streams and isinstance(streams[0], dict) else None
+    try:
+        sample_rate = int(raw_rate) if not isinstance(raw_rate, bool) else 0
+    except (TypeError, ValueError):
+        sample_rate = 0
+    if sample_rate <= 0:
+        sample_rate = 44_100
+    padding_ms = -(-1024 * 1000 // sample_rate)
+    if _duration_ms(probe) > max_duration_ms + padding_ms:
+        raise PolicyError("IMPORT_TOO_LONG")
+
+
 def _fit(source: Path, root: Path, max_bytes: int, max_duration_ms: int) -> Path:
     """Remux when the streams already fit; otherwise re-encode to a bitrate that fits the cap."""
+    # ffprobe reports the container headers' duration, but ffmpeg copies
+    # and encodes every sample: headers claiming one second on a file
+    # whose samples run far past the cap would otherwise drive a
+    # full-length encode at a short clip's bitrate before run_import's
+    # final probe refused it. Cap every ffmpeg pass at one second past
+    # the limit (a source at the limit is never truncated) and probe
+    # each output, whose headers ffmpeg writes from the samples it
+    # actually processed, so an over-cap source is refused here.
+    limit = f"{(max_duration_ms + 1000) / 1000:.3f}"
     probe = _probe(source)
     fmt = probe.get("format") if isinstance(probe, dict) else None
     if isinstance(fmt, dict) and fmt.get("duration") is None:
@@ -499,7 +584,7 @@ def _fit(source: Path, root: Path, max_bytes: int, max_duration_ms: int) -> Path
         # has no Duration element and no index, so ffprobe reports none. A
         # stream copy into a seekable Matroska file writes both; probe that.
         indexed = root / "indexed.mkv"
-        _ffmpeg(["-i", str(source), "-map", "0:V", "-map", "0:a?", "-c", "copy", "-f", "matroska", str(indexed)])
+        _ffmpeg(["-i", str(source), "-t", limit, "-map", "0:V", "-map", "0:a?", "-c", "copy", "-f", "matroska", str(indexed)])
         source = indexed
         probe = _probe(source)
     duration_ms = _duration_ms(probe)
@@ -524,9 +609,13 @@ def _fit(source: Path, root: Path, max_bytes: int, max_duration_ms: int) -> Path
         and (not audio or audio.get("codec_name") == "aac")
         and source.stat().st_size <= max_bytes
     ):
-        _ffmpeg(["-i", str(source), *maps, "-c", "copy", *common, str(copied)])
+        _ffmpeg(["-i", str(source), "-t", limit, *maps, "-c", "copy", *common, str(copied)])
+        if _duration_ms(_probe(copied)) > max_duration_ms:
+            raise PolicyError("IMPORT_TOO_LONG")
         if copied.stat().st_size <= max_bytes:
             return copied
+    if audio:
+        _assert_decoded_audio_within_cap(source, root, audio_map, limit, max_duration_ms)
     rate = video_bitrate_kbps(max_bytes, duration_ms, bool(audio))
     height = 720 if rate >= 1500 else 480 if rate >= 450 else 360
     encoded = root / "encoded.mp4"
@@ -535,7 +624,7 @@ def _fit(source: Path, root: Path, max_bytes: int, max_duration_ms: int) -> Path
             break
         _ffmpeg(
             [
-                "-i", str(source), *maps,
+                "-i", str(source), "-t", limit, *maps,
                 # The tier caps the short side, so a portrait recording keeps 720x1280
                 # rather than 406x720. libx264 with yuv420p needs even sides: round an
                 # odd one down one row, and derive the other with -2. A one-pixel side
@@ -547,10 +636,18 @@ def _fit(source: Path, root: Path, max_bytes: int, max_duration_ms: int) -> Path
                 ),
                 "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "main", "-pix_fmt", "yuv420p",
                 "-b:v", f"{attempt}k", "-maxrate", f"{int(attempt * 1.2)}k", "-bufsize", f"{attempt * 2}k",
-                *(["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ac", "2"] if audio else []),
+                # The AAC encoder pads its final frame, so a source exactly
+                # at the cap re-encodes a few ms over it; trim the audio to
+                # the cap rather than refusing an in-limit import. The
+                # decoded-audio check above has already established that
+                # nothing past the cap but that padding is discarded.
+                *(["-af", f"atrim=end={max_duration_ms / 1000:.3f}",
+                    "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ac", "2"] if audio else []),
                 *common, str(encoded),
             ]
         )
+        if _duration_ms(_probe(encoded)) > max_duration_ms:
+            raise PolicyError("IMPORT_TOO_LONG")
         if encoded.stat().st_size <= max_bytes:
             return encoded
     raise PolicyError("IMPORT_TOO_LARGE")
@@ -593,10 +690,17 @@ def _put_file(url: str, path: Path, size: int) -> None:
                 headers={"content-type": "video/mp4", "content-length": str(size), "host": host},
                 extensions={"sni_hostname": host},
             )
-            response = client.send(request)
+            # Only the status is read: without stream=True httpx reads
+            # the whole response body into memory to report it, however
+            # large the upload endpoint's reply is.
+            response = client.send(request, stream=True)
+            try:
+                status = response.status_code
+            finally:
+                response.close()
     except httpx.HTTPError as error:
         raise PolicyError("IMPORT_UPLOAD_FAILED") from error
-    if response.status_code not in (200, 201, 204):
+    if status not in (200, 201, 204):
         raise PolicyError("IMPORT_UPLOAD_FAILED")
 
 

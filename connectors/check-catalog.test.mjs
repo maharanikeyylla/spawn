@@ -65,7 +65,10 @@ function fixture() {
   };
 }
 
-function realContractCapture(scopes, capabilities = ["bull_funded_orders", "room_arrivals"]) {
+const ALL_HOST_CAPABILITIES = [...new Set(REAL_CONTRACT.tools
+  .map(tool => tool.required_host_capability).filter(Boolean))];
+
+function realContractCapture(scopes, capabilities = ALL_HOST_CAPABILITIES) {
   const scopeSet = new Set(scopes);
   const inScopeTools = REAL_CONTRACT.tools
     .filter(t => t.required_scopes.every(s => scopeSet.has(s)) && (!t.required_host_capability || capabilities.includes(t.required_host_capability)))
@@ -369,9 +372,9 @@ test('schema negative zero distinction does not change numeric identity counter 
   assert.equal(run(f).overallMatch, true);
 });
 
-test('real contract: full-scope capture matches all 67 tools; drift on ungrouped or optional in-scope tools fails', () => {
+test('real contract: full-scope capture matches all 85 tools; drift on ungrouped or optional in-scope tools fails', () => {
   const allScopes = [...new Set(REAL_CONTRACT.tools.flatMap(t => t.required_scopes))].sort();
-  assert.equal(REAL_CONTRACT.tools.length, 67);
+  assert.equal(REAL_CONTRACT.tools.length, 85);
 
   const valid = checkCatalog(realContractCapture(allScopes), REAL_CONTRACT);
   assert.equal(valid.overallMatch, true);
@@ -426,6 +429,11 @@ test('conversation schemas retain their generated scopes and participate in full
     spawn_open_conversation: ['conversations:write'],
     spawn_read_conversation: ['conversations:read'],
     spawn_send_message: ['conversations:write'],
+    spawn_list_wake_hosts: ['conversations:read', 'conversations:write'],
+    spawn_read_wake_host_probe: ['conversations:read', 'conversations:write'],
+    spawn_confirm_wake_host: ['conversations:read', 'conversations:write'],
+    spawn_claim_room_wake: ['rooms:read_selected', 'conversations:read', 'conversations:write'],
+    spawn_reply_to_room_wake: ['rooms:read_selected', 'conversations:read', 'conversations:write'],
   };
   const actual = REAL_CONTRACT.tools.filter(t => t.required_scopes.some(scope => scope.startsWith('conversations:')));
   assert.deepEqual(actual.map(t => t.name).sort(), Object.keys(expected).sort());
@@ -494,6 +502,32 @@ test('room arrival requires its own host capability and selected-room scope', ()
   enabled.before.host_capabilities = [];
   enabled.after.host_capabilities = [];
   assert.deepEqual(checkCatalog(enabled, REAL_CONTRACT).outsideCapability, names);
+});
+
+test('new directory, commissioning, outsourcing, wake and market profiles remain opt-in observations', () => {
+  const scopes = [...new Set(REAL_CONTRACT.tools.flatMap(tool => tool.required_scopes))];
+  const profiles = {
+    public_directory: ['spawn_find_public_capabilities', 'spawn_read_public_custodian'],
+    native_backroom_work: ['spawn_get_backroom_request', 'spawn_request_backroom_work'],
+    owner_approved_outsource: ['spawn_cancel_outsource', 'spawn_get_outsource_status', 'spawn_propose_outsource'],
+    native_host_wake: ['spawn_confirm_wake_host', 'spawn_list_wake_hosts', 'spawn_read_wake_host_probe'],
+    native_room_wake: ['spawn_claim_room_wake', 'spawn_reply_to_room_wake'],
+    market_execution: ['spawn_agent_wallet_challenge', 'spawn_agent_wallet_status', 'spawn_begin_market_order',
+      'spawn_connect_agent_wallet', 'spawn_get_market_order', 'spawn_submit_market_order'],
+  };
+  for (const [capability, names] of Object.entries(profiles)) {
+    const enabled = realContractCapture(scopes, [capability]);
+    assert.equal(checkCatalog(enabled, REAL_CONTRACT).overallMatch, true, capability);
+    assert.deepEqual(REAL_CONTRACT.tools.filter(tool => tool.required_host_capability === capability)
+      .map(tool => tool.name).sort(), [...names].sort());
+    enabled.before.host_capabilities = [];
+    enabled.after.host_capabilities = [];
+    assert.deepEqual(checkCatalog(enabled, REAL_CONTRACT).outsideCapability, [...names].sort());
+  }
+  const directory = REAL_CONTRACT.tools.filter(tool => tool.required_host_capability === 'public_directory');
+  assert.ok(directory.every(tool => tool.required_scopes.length === 0 && tool.annotations.readOnlyHint === true));
+  const outsource = REAL_CONTRACT.tools.filter(tool => tool.required_host_capability === 'owner_approved_outsource');
+  assert.ok(outsource.every(tool => tool.required_scopes.join(',') === 'commissions:request,rooms:read_selected'));
 });
 
 test('CLI still compares when it is reached through a symlinked directory', () => {
@@ -832,6 +866,12 @@ test('a blank-rendering identity or set entry does not bind a capture', () => {
   joined.before.owner_id = 'fixture\u200downer';
   joined.after = structuredClone(joined.before);
   assert.equal(checkCatalog(joined, contract).overallMatch, true);
+  for (const spoof of ['fixture\u{e0061}_owner', 'fixture\u206a_owner', 'fixture\u206f_owner']) {
+    const spoofed = structuredClone(capture);
+    spoofed.before.owner_id = spoof;
+    spoofed.after = structuredClone(spoofed.before);
+    assert.throws(() => checkCatalog(spoofed, contract), /identity_binding_missing/);
+  }
 });
 
 test('bounded read returns the identity of the same handle it read', async () => {
@@ -864,9 +904,8 @@ test('interlinear annotation and Egyptian format controls do not bind an identit
      // them: a blank-only owner_id binds a capture whose authority was never
      // identified, and "fixture<U+13430>owner" binds as a distinct owner that
      // renders as "fixtureowner". backrooms/check.mjs and mods/check.mjs
-     // refuse the same set in catalogue names; open PR #1753 refuses a
-     // different invisible/control set in this same function but does not
-     // cover either range.
+     // refuse the same set in catalogue names; this identity check also
+     // covers both ranges.
      const { contract, capture } = fixture();
   for (const blank of ['\uFFF9', '\uFFFA', '\uFFFB', '\u{13430}', '\u{1343F}']) {
     const blankOwner = structuredClone(capture);
@@ -887,5 +926,55 @@ test('interlinear annotation and Egyptian format controls do not bind an identit
     room.before.room_ids = [`r${spoof}1`];
     room.after = structuredClone(room.before);
     assert.throws(() => checkCatalog(room, contract), /identity_sets_invalid/, JSON.stringify(spoof));
+  }
+});
+
+test('embedded invisible or control characters do not bind an identity', () => {
+  // visibleString only refused values made *only* of blank-rendering
+  // characters. Embedded in visible text, the purely invisible format
+  // characters (U+00AD, U+034F, U+180E), invisible mathematical operators
+  // (U+2061-U+2064), zero-width format characters (U+200B, U+2060, U+FEFF),
+  // bidi controls and C0/C1 controls render as a different identity than
+  // the one compared: "fixture\u00adowner" displays as "fixtureowner"
+  // yet binds as a distinct owner, and the same spoof in a room id makes
+  // two set entries render as one. backrooms/check.mjs, mods/check.mjs
+  // and connectors/check-connector.mjs already refuse this set in
+  // catalogue names and identifiers. A lone surrogate is likewise not a
+  // Unicode scalar value: UTF-8 encoding writes it as U+FFFD, so the
+  // identity compared is not the identity a reader sees. The blank-only
+  // test above strips Braille blank, Hangul fillers and the default-
+  // ignorable Khmer/Mongolian/variation selectors from its visible-text
+  // copy. Embedded filler characters must not bind a separate identity:
+  // "fixture\u2800owner" renders with an empty gap yet binds as a
+  // distinct owner, and "fixture\ufe0fowner" displays as "fixtureowner".
+  const { contract, capture } = fixture();
+  for (const spoof of ['\u00ad', '\u034f', '\u180e', '\u2061', '\u2064', '\u200b', '\u2060', '\ufeff', '\u202e', '\u2066', '\u0007', '\u0085', '\ud800', '\u2800', '\u115f', '\u1160', '\u3164', '\uffa0']) {
+    const owner = structuredClone(capture);
+    owner.before.owner_id = `fixture${spoof}owner`;
+    owner.after = structuredClone(owner.before);
+    assert.throws(() => checkCatalog(owner, contract), /identity_binding_missing/, JSON.stringify(spoof));
+    const room = structuredClone(capture);
+    room.before.room_ids = [`r${spoof}1`];
+    room.after = structuredClone(room.before);
+    assert.throws(() => checkCatalog(room, contract), /identity_sets_invalid/, JSON.stringify(spoof));
+  }
+  // Joiners inside a visible identifier still bind (see blank test above).
+  const joined = structuredClone(capture);
+  joined.before.owner_id = 'fixture\u200cowner';
+  joined.after = structuredClone(joined.before);
+  assert.equal(checkCatalog(joined, contract).overallMatch, true);
+});
+
+test('identity validation requires a base character but preserves accents and presentation', () => {
+  const { contract, capture } = fixture();
+  for (const owner_id of ['\u0301', '\u0301\u20dd']) {
+    const next = structuredClone(capture);
+    next.before.owner_id = owner_id; next.after = structuredClone(next.before);
+    assert.throws(() => checkCatalog(next, contract), /identity_binding_missing/);
+  }
+  for (const owner_id of ['fixture\u0301owner', 'weather\u2600\ufe0f', '\u1820\u180b', '\u4e00\u{e0100}', '\u115f\u1161', '\u1100\u1160']) {
+    const next = structuredClone(capture);
+    next.before.owner_id = owner_id; next.after = structuredClone(next.before);
+    assert.equal(checkCatalog(next, contract).overallMatch, true);
   }
 });

@@ -9,6 +9,11 @@ export function cloneStructured<T>(value: T, code: string): T {
 }
 // TextEncoder, and so the on-chain borsh string, writes a lone surrogate as U+FFFD.
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+// Unicode RGI flag tag sequences (UTS #51, Annex C). Explicit strings keep
+// the SDK's ES2022/browser target; Unicode-set /v regexes require ES2024.
+const SUBDIVISION_FLAGS = ['gbeng', 'gbsct', 'gbwls'].map(region =>
+  '\u{1f3f4}' + [...region].map(char => String.fromCodePoint(0xe0000 + char.charCodeAt(0))).join('') + '\u{e007f}');
+
 export function validateText(value: unknown, maxBytes: number, code: string, { zeroWidth = 'refuse', allowLoneSurrogate = false }: { zeroWidth?: 'refuse' | 'visible' | 'stored'; allowLoneSurrogate?: boolean } = {}): asserts value is string {
   // Zero-width format characters are invisible, and trim() does not remove
   // U+200B, so a name of only U+200B passes the non-empty check above yet
@@ -18,22 +23,34 @@ export function validateText(value: unknown, maxBytes: number, code: string, { z
   // Free text (a proposal reason) is not a name: Thai, Khmer or Japanese
   // prose carries U+200B word breaks. 'visible' allows them in new free text
   // as long as visible text remains, like a mod description (mods/check.mjs).
+// The strip must cover the whole blank-rendering set (default-ignorable
+  // format characters plus the blank fillers, as requireVisibleText does)
+  // and the interlinear annotation anchors U+FFF9-U+FFFB and Egyptian
+  // hieroglyph format controls U+13430-U+1343F, none of which trim() removes:
+  // a reason made only of them would otherwise pass as "visible text".
   // 'stored' re-reads text written before this rule existed (#1048): it
   // applies the old rule unchanged, so an entry the old writer stored, even
   // one of only U+200B, never makes its whole ledger unreadable.
   const zeroWidthOk = typeof value === 'string' && (
     zeroWidth === 'stored' ? true
-      : zeroWidth === 'visible' ? value.replace(/[\u200b\u2060\ufeff]/gu, '').trim().length > 0
-      : !/[\u200b\u2060\ufeff]/u.test(value));
+      : zeroWidth === 'visible' ? value.replace(/[\p{Default_Ignorable_Code_Point}\u2800\u115f\u3164\uffa0\ufff9-\ufffb\u{13430}-\u{1343f}]/gu, '').trim().length > 0
+    : !/[\u200b\u2060\ufeff]/u.test(value));
   // U+2028/U+2029 are line/paragraph separators (Zl/Zp), not controls or
   // format characters, so the regex below let them through: a new token
   // name like "Neon\u2028Karaoke" rendered on two lines on the token page
   // and in wallets, the single-line display spoof mods/check.mjs refuses
   // for mod names. New single-line text only ('refuse' mode): 'stored'
   // re-reads and 'visible' free text keep the old rule.
+  // Complete subdivision flag emoji contain tag format characters that
+  // are essential to their visible identity. Exempt recognized sequences
+  // in the validation copy, while refusing stray/incomplete invisible tags.
+  const formatOk = typeof value === 'string' && (
+    zeroWidth !== 'refuse' || !/(?![\u200c\u200d])\p{Cf}/u.test(
+      SUBDIVISION_FLAGS.reduce((text, flag) => text.replaceAll(flag, ''), value),
+    ));
   const lineSeparatorOk = typeof value === 'string' && (
     zeroWidth !== 'refuse' || !/[\u2028\u2029]/u.test(value));
-  requireCondition(typeof value === 'string' && value.length > 0 && value === value.trim() && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value) && zeroWidthOk && lineSeparatorOk && (allowLoneSurrogate === true || !LONE_SURROGATE.test(value)) && new TextEncoder().encode(value).length <= maxBytes, code);
+  requireCondition(typeof value === 'string' && value.length > 0 && value === value.trim() && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value) && zeroWidthOk && formatOk && lineSeparatorOk && (allowLoneSurrogate === true || !LONE_SURROGATE.test(value)) && new TextEncoder().encode(value).length <= maxBytes, code);
 }
 // U+200C/U+200D and the other default-ignorable format characters render as
 // nothing on their own, as do the blank fillers outside that property
@@ -48,7 +65,13 @@ export function validateText(value: unknown, maxBytes: number, code: string, { z
 // so they survived this strip set: a description made only of them passed
 // requireVisibleText yet displays blank. Same gap mods/check.mjs and
 // backrooms/check.mjs closed for their visible-text rules.
-const BLANK_RENDERING = /[\p{Default_Ignorable_Code_Point}\u2800\u115f\u3164\uffa0\ufff9-\ufffb\u{13430}-\u{1343f}]/gu;
+// Mn/Me combining marks are the same: a lone mark (U+0301, U+20D0) has no
+// base character to render on, so a name, symbol or description made only
+// of marks passed requireVisibleText yet displays blank. Stripping marks
+// from the validation copy leaves the base letters of real text standing,
+// the lone-mark rule backrooms/check.mjs and the clipper caption guard
+// apply.
+const BLANK_RENDERING = /[\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\u2800\u115f\u3164\uffa0\ufff9-\ufffb\u{13430}-\u{1343f}]/gu;
 export function requireVisibleText(value: string, code: string): void {
   requireCondition(value.replace(BLANK_RENDERING, '').trim().length > 0, code);
 }
@@ -57,6 +80,14 @@ export function validatePublicHttps(value: unknown, maxBytes = 2048): asserts va
   const host = validatedLaunchHost(value, maxBytes, true);
   // RFC 2606 reserves the .example TLD. Second-level names such as example.com remain valid.
   requireCondition(!host.endsWith('.example'), 'INVALID_PUBLIC_URL');
+  // Delegated TLDs are letters only (ccTLD/gTLD) or xn-- punycode for IDN
+  // TLDs, so a one-character final label, or one carrying a digit or a
+  // hyphen outside the xn-- prefix (example.x, example.c0m, example.co-m),
+  // names a TLD that cannot exist: it can never resolve publicly or carry
+  // a publicly trusted certificate, exactly like the .example names above.
+  // New writes only, like .example: stored launch/receipt reconstruction
+  // keeps the old rule. Digit-bearing subdomains stay valid.
+  requireCondition(/^(?:[a-z]{2,}|xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)$/.test(host.split('.').at(-1)!), 'INVALID_PUBLIC_URL');
 }
 
 // Only for reconstructing a previously prepared creation during receipt verification.
@@ -163,19 +194,57 @@ export function validatePublicMetadata(value: unknown): PublicMetadata {
 // count alone does not bound the output either: an array repeating one
 // long string visits few nodes but expands to the string length times
 // the repeat count, so charge string and key characters against a
-// second budget before materializing the expansion.
+// second budget before materializing the expansion. Charge the encoded
+// form, not the raw length: a control character encodes as six
+// characters (\u0000), so raw charging let an escaped payload
+// materialize roughly six times the budget, and a number leaf encodes
+// to up to 16 characters while visiting one node.
+// Neither budget bounds
+// nesting depth: a value nested tens of thousands of levels deep stays
+// within both while recursing until the stack overflows with an uncaught
+// RangeError instead of the typed refusal below, so cap depth as the
+// backroom-runtime canonicalizer does; hashed launch/economy values are
+// only a few levels deep.
+// Encoded JSON string length (quotes included) without materializing the
+// escaped form first, as agents/backroom-runtime's canonicalJson counts it.
+function jsonStringLength(value: string): number {
+  let length = 2;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 ||
+        code === 0x0a || code === 0x0c || code === 0x0d) length += 2;
+    else if (code < 0x20) length += 6;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { length += 2; i++; }
+      else length += 6; // a lone surrogate encodes as \udXXX
+    } else if (code >= 0xdc00 && code <= 0xdfff) length += 6;
+    else length += 1;
+  }
+  return length;
+}
 const CANONICAL_NODE_BUDGET = 200_000;
 const CANONICAL_CHAR_BUDGET = 1_000_000;
-function serializeCanonical(value: unknown, seen: Set<object>, budget: { nodes: number; chars: number }): string {
-  requireCondition(--budget.nodes >= 0, 'NON_CANONICAL_VALUE');
+const CANONICAL_DEPTH_BUDGET = 32;
+function serializeCanonical(value: unknown, seen: Set<object>, budget: { nodes: number; chars: number }, depth: number): string {
+  requireCondition(depth <= CANONICAL_DEPTH_BUDGET && --budget.nodes >= 0, 'NON_CANONICAL_VALUE');
   if (typeof value === 'string') {
-    budget.chars -= value.length;
+    budget.chars -= jsonStringLength(value);
     requireCondition(budget.chars >= 0, 'NON_CANONICAL_VALUE');
+    return JSON.stringify(value);
   }
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (value === null || typeof value === 'boolean') {
+    const encoded = JSON.stringify(value);
+    budget.chars -= encoded.length;
+    requireCondition(budget.chars >= 0, 'NON_CANONICAL_VALUE');
+    return encoded;
+  }
   if (typeof value === 'number') {
     requireCondition(Number.isSafeInteger(value) && !Object.is(value, -0), 'NON_CANONICAL_NUMBER');
-    return JSON.stringify(value);
+    const encoded = JSON.stringify(value);
+    budget.chars -= encoded.length;
+    requireCondition(budget.chars >= 0, 'NON_CANONICAL_VALUE');
+    return encoded;
   }
   requireCondition(typeof value === 'object' && !seen.has(value), 'NON_CANONICAL_VALUE');
   seen.add(value);
@@ -205,7 +274,7 @@ function serializeCanonical(value: unknown, seen: Set<object>, budget: { nodes: 
           throw new LaunchError('NON_CANONICAL_VALUE');
         }
         requireCondition(descriptor !== undefined && descriptor.enumerable === true && 'value' in descriptor, 'NON_CANONICAL_VALUE');
-        items.push(serializeCanonical(descriptor.value, seen, budget));
+        items.push(serializeCanonical(descriptor.value, seen, budget, depth + 1));
       }
       return `[${items.join(',')}]`;
     }
@@ -221,7 +290,7 @@ function serializeCanonical(value: unknown, seen: Set<object>, budget: { nodes: 
     const entries: [string, unknown][] = [];
     for (const key of ownKeys) {
       requireCondition(typeof key === 'string', 'NON_CANONICAL_VALUE');
-      budget.chars -= key.length;
+      budget.chars -= jsonStringLength(key) + 1; // encoded key plus its colon
       requireCondition(budget.chars >= 0, 'NON_CANONICAL_VALUE');
       let descriptor: PropertyDescriptor | undefined;
       try {
@@ -233,13 +302,13 @@ function serializeCanonical(value: unknown, seen: Set<object>, budget: { nodes: 
       entries.push([key, descriptor.value]);
     }
     entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${serializeCanonical(entryValue, seen, budget)}`).join(',')}}`;
+    return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${serializeCanonical(entryValue, seen, budget, depth + 1)}`).join(',')}}`;
   } finally {
     seen.delete(value);
   }
 }
 export function canonicalJson(value: unknown): string {
-  return serializeCanonical(value, new Set<object>(), { nodes: CANONICAL_NODE_BUDGET, chars: CANONICAL_CHAR_BUDGET });
+  return serializeCanonical(value, new Set<object>(), { nodes: CANONICAL_NODE_BUDGET, chars: CANONICAL_CHAR_BUDGET }, 0);
 }
 const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
 const typedArrayToStringTag = Object.getOwnPropertyDescriptor(
